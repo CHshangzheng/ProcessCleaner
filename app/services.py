@@ -10,6 +10,7 @@
 """
 
 import os
+import re
 import subprocess
 import winreg
 
@@ -20,8 +21,11 @@ PROTECTED_SERVICES = {
     "winlogon", "csrss", "lsass", "services", "smss", "wininit", "dwm",
     "rpcss", "dcomlaunch", "plugplay", "power", "samss", "winmgmt",
     "securityhealthservice", "mpssvc", "wlansvc", "dhcpserver",
-    "nsi", "netprofm", "eventlog", "profSvc".lower(), "themes",
+    "nsi", "netprofm", "eventlog", "profsvc", "themes",
     "audiosrv", "audioendpointbuilder", "bfe", "cryptsvc",
+    "gpsvc", "schedule", "seclogon", "dhcpcsvc", "lanmanworkstation",
+    "lanmanserver", "nlasvc", "userprofile", "ubpm", "state repository",
+    "appxsvc", "tokensbroker", "licensemanager", "clipsvc",
 }
 
 
@@ -76,6 +80,47 @@ def match_services(target_path, name=None):
 
 def is_protected_service(name):
     return (name or "").lower() in PROTECTED_SERVICES
+
+
+def _first_executable(binpath):
+    """从服务映像路径里取出第一个可执行文件路径（剥离引号与启动参数）。"""
+    if not binpath:
+        return ""
+    p = binpath.strip()
+    if p.startswith('"'):
+        m = re.match(r'"([^"]+)"', p)
+        if m:
+            p = m.group(1)
+    # 先剥内核设备前缀 \??\ 与 \SystemRoot\ 写法。
+    if p.startswith("\\??\\"):
+        p = p[4:]
+    if p.upper().startswith("\\SYSTEMROOT"):
+        root = os.environ.get("SystemRoot", r"C:\Windows")
+        p = root + p[len("\\SystemRoot"):]
+    p = os.path.expandvars(p)
+    # 无引号但路径含空格时，从盘符一直取到可执行扩展名结束，避免被空格截断。
+    m = re.match(r'([A-Za-z]:\\.*?\.(?:exe|sys|dll|com|scr))', p, re.I)
+    if m:
+        p = m.group(1)
+    else:
+        p = p.split()[0] if p.split() else ""
+    return p
+
+
+def binpath_missing(binpath):
+    """服务映像指向的可执行文件是否已不存在；取不到路径返回 None（不判孤儿）。
+
+    非绝对路径、解析不出盘符、svchost 包装服务的项保守返回 None，
+    避免把环境变量/相对路径/系统宿主进程误判成残留。
+    """
+    exe = _first_executable(binpath)
+    if not exe:
+        return None
+    if ":" not in exe[:4]:
+        return None
+    if os.path.basename(exe).lower() in ("svchost.exe", "svchost"):
+        return None
+    return not os.path.exists(exe)
 
 
 # ---------------------------------------------------------------------------
@@ -253,7 +298,11 @@ def _root_name(root):
 
 
 def list_startup_items():
-    """读取注册表 Run/RunOnce 自启项，返回 list[dict]。"""
+    """读取注册表 Run/RunOnce 自启项，并并入启动文件夹快捷方式，返回 list[dict]。
+
+    条目 kind：reg=注册表值（delete_startup_value 处置）；file=启动文件夹快捷方式
+    （delete_startup_file 处置）。
+    """
     items = []
     for root, subkey in RUN_KEYS:
         try:
@@ -265,6 +314,7 @@ def list_startup_items():
                     except OSError:
                         break
                     items.append({
+                        "kind": "reg",
                         "root": _root_name(root),
                         "root_key": root,
                         "key_path": subkey,
@@ -274,7 +324,39 @@ def list_startup_items():
                     i += 1
         except OSError:
             continue
+
+    # 启动文件夹里的 .lnk 快捷方式（注册表 Run 键之外的另一类自启）。
+    for folder in _startup_folders():
+        if not os.path.isdir(folder):
+            continue
+        try:
+            entries = os.listdir(folder)
+        except OSError:
+            continue
+        for entry in entries:
+            if not entry.lower().endswith(".lnk"):
+                continue
+            lnk_path = os.path.join(folder, entry)
+            target = _resolve_lnk_target(lnk_path)
+            items.append({
+                "kind": "file",
+                "root": "启动文件夹",
+                "root_key": None,
+                "key_path": folder,
+                "value_name": entry,
+                "command": target or lnk_path,
+                "file_path": lnk_path,
+            })
     return items
+
+
+def _resolve_lnk_target(lnk_path):
+    """尽力解析快捷方式指向的可执行路径；解析不出返回空串。"""
+    try:
+        from . import droptarget  # 延迟导入，避免模块间循环依赖
+        return droptarget.resolve_lnk(lnk_path) or ""
+    except Exception:  # noqa: BLE001
+        return ""
 
 
 def match_startup(target_path, name=None):
@@ -297,7 +379,9 @@ def match_startup(target_path, name=None):
 
 
 def delete_startup_value(item):
-    """删除单条自启项注册表值；返回 (ok, message)。"""
+    """删除单条自启项注册表值；文件夹快捷方式条目改走文件删除。返回 (ok, message)。"""
+    if item.get("kind") == "file":
+        return delete_startup_file(item.get("file_path") or "")
     try:
         with winreg.OpenKey(item["root_key"], item["key_path"], 0, winreg.KEY_SET_VALUE) as key:
             winreg.DeleteValue(key, item["value_name"])

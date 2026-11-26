@@ -278,6 +278,43 @@ def count_by_verdict(drivers):
     return can, check, keep
 
 
+def list_orphan_driver_services():
+    """枚举「登记还在、但对应 .sys 文件已不存在」的残留驱动服务。
+
+    已加载驱动由 list_loaded_drivers 覆盖；这里补注册表 Services 里那些
+    卸载残留、或指向失效文件的驱动服务。系统目录下的缺失项保守不判孤儿。
+    """
+    out = []
+    for svc in services.list_driver_services():
+        binpath = svc.get("binpath") or ""
+        if not binpath:
+            continue
+        if not services.binpath_missing(binpath):
+            continue
+        img = services._first_executable(binpath)
+        if _is_system_dir_path(img):
+            continue
+        base = os.path.basename(img) or (svc.get("name", "") + ".sys")
+        family = risk.family_tag(base) or risk.family_tag(
+            risk.stem_of(base))
+        out.append({
+            "name": base,
+            "path": img,
+            "service_name": svc.get("name", ""),
+            "display_name": svc.get("display_name", ""),
+            "driver_type": _driver_type_label(svc.get("type", "")),
+            "start_type": svc.get("start_type", ""),
+            "family": family or "",
+            "protected": False,
+            "verdict": _VERDICT_CHECK,
+            "risk": "残留驱动服务",
+            "advice": "驱动服务登记还在，但对应的驱动文件已经不存在，多半是卸载残留；核对后可清理服务。",
+            "orphan": True,
+        })
+    out.sort(key=lambda d: (VERDICT_ORDER.get(d["verdict"], 9), d["name"]))
+    return out
+
+
 def match_drivers_for_target(drivers_list, target_path, target_name=""):
     """按拖入的程序/快捷方式归属，挑出属于同一软件的驱动。
 

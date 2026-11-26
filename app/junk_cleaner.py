@@ -66,6 +66,55 @@ def _browser_cache_dirs():
     return [p for p in out if p]
 
 
+def _app_cache_dirs():
+    """常见国产聊天/媒体/下载软件的缓存目录（只取缓存子目录，不碰聊天记录与下载文件）。
+
+    路径不存在时扫描阶段自动跳过；每个条目都限定到 Cache / GpuCache / Code Cache
+    这类纯缓存子目录，避免误删接收的文件、表情或聊天数据库。
+    """
+    out = []
+    cache_subs = ("Cache", "Code Cache", "GpuCache", "DXCache", "GLCache")
+
+    def _collect(base):
+        if not base or not os.path.isdir(base):
+            return
+        # 一层子目录里找缓存目录（按配置文件/版本号分目录的情况）。
+        try:
+            subs = os.listdir(base)
+        except OSError:
+            subs = []
+        for sub in subs:
+            for cs in cache_subs:
+                cand = _p(base, sub, cs)
+                if cand and os.path.isdir(cand):
+                    out.append(cand)
+            # 基准目录本身下直接带缓存子目录的情况。
+            for cs in cache_subs:
+                cand = _p(base, cs)
+                if cand and os.path.isdir(cand):
+                    out.append(cand)
+
+    if LOCAL:
+        _collect(_p(LOCAL, "Tencent", "QQNT"))
+        _collect(_p(LOCAL, "Tencent", "QQLive"))
+        _collect(_p(LOCAL, "Tencent", "WeChat"))
+        _collect(_p(LOCAL, "iqiyi"))
+        _collect(_p(LOCAL, "Thunder Network"))
+        _collect(_p(LOCAL, "DingTalk"))
+    if ROAMING:
+        _collect(_p(ROAMING, "Tencent", "WeChat"))
+        _collect(_p(ROAMING, "Tencent", "WXWork"))
+        _collect(_p(ROAMING, "DingTalk"))
+        _collect(_p(ROAMING, "Kingsoft", "WPS Office"))
+    # 去重保序。
+    seen, uniq = set(), []
+    for p in out:
+        if p and p not in seen:
+            seen.add(p)
+            uniq.append(p)
+    return uniq
+
+
 # 规则：kind = dir(清空目录内容) / glob(删匹配文件) / recycle(清空回收站)
 RULES = [
     {
@@ -204,6 +253,61 @@ RULES = [
         "desc": "被隔离的可疑文件。清空后这些文件无法再从隔离区恢复；确认不需要恢复再清。",
         "admin": True, "level": "谨慎",
         "targets": [{"kind": "dir", "path": _p(PROGRAMDATA, "Microsoft", "Windows Defender", "Quarantine")}],
+    },
+    {
+        "id": "app_cache",
+        "name": "聊天/视频软件缓存",
+        "desc": "QQ、微信、钉钉、腾讯视频、爱奇艺、迅雷等软件的网页/图片缓存；不动聊天记录、接收的文件和表情。",
+        "admin": False, "level": "安全",
+        "targets": [{"kind": "dir", "path": d} for d in _app_cache_dirs()],
+    },
+    {
+        "id": "gpu_shader_nv_amd",
+        "name": "显卡厂商着色器缓存",
+        "desc": "NVIDIA / AMD 显卡缓存的着色器编译结果，删掉后首次运行游戏或图形程序会稍慢并自动重建。",
+        "admin": False, "level": "谨慎",
+        "targets": [
+            {"kind": "dir", "path": _p(LOCAL, "NVIDIA", "DXCache")},
+            {"kind": "dir", "path": _p(LOCAL, "NVIDIA", "GLCache")},
+            {"kind": "dir", "path": _p(LOCAL, "NVIDIA Corporation", "NV_Cache")},
+            {"kind": "dir", "path": _p(LOCAL, "AMD", "DxCache")},
+            {"kind": "dir", "path": _p(LOCAL, "AMD", "GLCache")},
+            {"kind": "dir", "path": _p(LOCAL, "ATI", "DxCache")},
+        ],
+    },
+    {
+        "id": "recent_jump_list",
+        "name": "最近使用记录（跳转列表）",
+        "desc": "任务栏/开始菜单里的最近文件快捷记录，清理后不删除文件本身，只是不再列出历史记录。",
+        "admin": False, "level": "谨慎",
+        "targets": [
+            {"kind": "dir", "path": _p(ROAMING, "Microsoft", "Windows", "Recent", "AutomaticDestinations")},
+            {"kind": "dir", "path": _p(ROAMING, "Microsoft", "Windows", "Recent", "CustomDestinations")},
+            {"kind": "glob", "path": _p(ROAMING, "Microsoft", "Windows", "Recent", "*.lnk")},
+        ],
+    },
+    {
+        "id": "temp_dumps",
+        "name": "临时目录崩溃转储",
+        "desc": "临时目录里残留的程序崩溃内存转储文件（.dmp），一般用于排错，普通用户用不到。",
+        "admin": False, "level": "安全",
+        "targets": [
+            {"kind": "glob", "path": _p(TEMP, "*.dmp")},
+            {"kind": "glob", "path": _p(WINDIR, "Temp", "*.dmp")},
+        ],
+    },
+    {
+        "id": "downloads_installer",
+        "name": "下载目录里的安装包",
+        "desc": "下载文件夹里的 exe/msi/压缩安装包。安装完一般可删；若还要留存或二次安装，请先取消勾选。",
+        "admin": False, "level": "谨慎",
+        "targets": [
+            {"kind": "glob", "path": _p(os.environ.get("USERPROFILE", ""), "Downloads", "*.exe")},
+            {"kind": "glob", "path": _p(os.environ.get("USERPROFILE", ""), "Downloads", "*.msi")},
+            {"kind": "glob", "path": _p(os.environ.get("USERPROFILE", ""), "Downloads", "*.zip")},
+            {"kind": "glob", "path": _p(os.environ.get("USERPROFILE", ""), "Downloads", "*.rar")},
+            {"kind": "glob", "path": _p(os.environ.get("USERPROFILE", ""), "Downloads", "*.7z")},
+        ],
     },
     {
         "id": "recycle_bin",

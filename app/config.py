@@ -45,13 +45,16 @@ SECURITY_ANTICHEAT_SUBSTR = (
     # 火绒
     "huorong", "hipsda", "hrsword", "hrapp",
     # 360 防护主进程（不含 360 浏览器/壁纸等附属）
-    "360safe", "360rps", "zhudongfangyu", "qhsafe", "360sd",
+    "360safe", "360rps", "zhudongfangyu", "qhsafe", "360sd", "360hip",
+    "360anti",
     # 金山防护主进程
     "kxetray", "kxecommon", "kwservice", "ksecore",
-    # BattlEye / EasyAntiCheat / ACE / Vanguard
+    # 腾讯电脑管家主防护
+    "qqpcmgr", "qqpctray", "qmsafe", "qmpersonal",
+    # BattlEye / EasyAntiCheat / ACE / Vanguard / 其它反作弊
     "beservice", "bedaisy", "battleye", "easyanticheat", "eac",
     "ace-base", "ace-game", "aceservice", "anti-cheat", "anticheat",
-    "vgc", "vgk", "vanguard",
+    "vgc", "vgk", "vanguard", "nprotect", "npgg", "xigncode", "eos",
     # 其它常见安全套件
     "avast", "avgnt", "avp", "kav", "mcshield", "symantec",
 )
@@ -63,15 +66,33 @@ SECURITY_ANTICHEAT_SUBSTR = (
 JUNK_FAMILIES = [
     {"name": "360附属", "prefixes": ["360"],
      "contains": ["360se", "360chrome", "360zip", "360huabao", "360pic",
-                  "360browser", "360看图", "360壁纸", "360压缩"]},
+                  "360browser", "360看图", "360壁纸", "360压缩",
+                  "360软件管家", "softmgr", "softmanager", "360downloads",
+                  "360desktop", "360画报", "360游戏"]},
     {"name": "2345全家桶", "prefixes": ["2345"],
      "contains": ["2345explorer", "2345mp", "2345pic", "2345好压",
-                  "2345browser", "2345网址", "2345王牌"]},
+                  "2345browser", "2345网址", "2345王牌", "2345安全卫士",
+                  "2345输入法", "2345手机助手", "2345游戏大厅", "2345加速"]},
     {"name": "鲁大师", "prefixes": [], "contains": ["ludashi", "masterlu", "鲁大师"]},
     {"name": "驱动精灵/人生", "prefixes": [],
-     "contains": ["drivergenius", "160driver", "驱动精灵", "驱动人生"]},
-    {"name": "迅雷后台", "prefixes": ["xunlei"], "contains": ["thunderplatform", "xlservice"]},
+     "contains": ["drivergenius", "160driver", "驱动精灵", "驱动人生",
+                  "dgservice", "drivergem", "dgdriver"]},
+    {"name": "迅雷后台", "prefixes": ["xunlei"],
+     "contains": ["thunderplatform", "xlservice", "xlgame", "xllive", "thunder"]},
     {"name": "爱奇艺后台", "prefixes": [], "contains": ["iqiyi", "qisvcs", "爱奇艺"]},
+    {"name": "视频/音乐后台", "prefixes": [],
+     "contains": ["qqlive", "youku", "kugou", "kugoumusic", "qqmusic",
+                  "cloudmusic", "tencentvideo", "优酷", "酷狗", "腾讯视频"]},
+    {"name": "金山毒霸附属", "prefixes": [],
+     "contains": ["ksafe", "ksmain", "duba", "kxo", "duba_an", "金山毒霸"]},
+    {"name": "推广压缩软件", "prefixes": [],
+     "contains": ["haozip", "kuaizip", "好压", "快压", "7zsetup"]},
+    {"name": "壁纸/屏保推广", "prefixes": [],
+     "contains": ["birdpaper", "go壁纸", "小鸟壁纸", "壁纸大师", "屏保",
+                  "huabao", "dhpingbao", "duohuipingbao", "动态壁纸"]},
+    {"name": "游戏盒子/模拟器", "prefixes": [],
+     "contains": ["gamebox", "gamecenter", "游戏盒子", "手游助手",
+                  "appplayer", "dnplayer", "雷电模拟器", "mumu"]},
     {"name": "弹窗广告/导航", "prefixes": [],
      "contains": ["popup", "adware", "adpush", "adplugin", "adpushup",
                   "弹窗", "推广插件", "热点资讯", "网址导航", "导航之家", "广告推送"]},
@@ -122,33 +143,35 @@ CATEGORY_SYSTEM = "系统服务"
 BROWSER_HINTS = (
     "msedge", "chrome", "firefox", "opera", "360se", "360chrome",
     "2345explorer", "qqbrowser", "sogouexplorer", "brave", "vivaldi",
-    "maxthon", "ucbrowser", "edgewebview",
+    "maxthon", "ucbrowser", "edgewebview", "opera_gx", "yandex",
 )
 CHAT_HINTS = (
     "wechat", "weixin", "dingtalk", "telegram", "feishu", "lark",
-    "skype", "discord", "wecom", "wxwork", "qq", "tim",
+    "skype", "discord", "wecom", "wxwork", "qq", "tim", "qqnt",
 )
 MEDIA_HINTS = (
     "iqiyi", "qqlive", "qmusic", "qqmusic", "netease", "cloudmusic",
     "potplayer", "mpv", "kodi", "bilibili", "douyin", "media.player",
     "player", "music", "video", "vlc", "spotify", "neteasecloud",
+    "youku", "kugou", "kugoumusic", "tencentvideo",
 )
 OFFICE_HINTS = (
     "winword", "excel", "powerpnt", "onenote", "acrobat", "wps",
     "wpp", "obsidian", "notepad", "office", "word", "pdf", "note",
+    "et", "wpscloud",
 )
 DOWNLOAD_HINTS = (
     "thunder", "xunlei", "updater", "setup", "installer", "update",
-    "downloader", "mini thunder",
+    "downloader", "mini thunder", "xllive",
 )
 CLOUD_HINTS = (
     "onedrive", "baidunetdisk", "aliyundrive", "quark", "115",
-    "dropbox", "googledrive", "nutstore", "heicconverter",
+    "dropbox", "googledrive", "nutstore", "heicconverter", "wpscloudsvr",
 )
 DRIVER_HINTS = (
     "nvcontainer", "nvsvc", "amd", "intel", "realtek", "audio", "hid",
     "keyboard", "mouse", "printer", "gpu", "display", "me_service",
-    "renesas", "synaptics",
+    "renesas", "synaptics", "amdkmdap", "rtk",
 )
 
 # 高 CPU 阈值（单次采样百分比），仅用于标注“占用偏高”，不等于可疑。

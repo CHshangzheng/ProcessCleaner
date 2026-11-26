@@ -261,6 +261,12 @@ class _DriverScanWorker(QObject):
     def run(self):
         try:
             items = drivers.list_loaded_drivers()
+            # 并入未加载但登记残留的驱动服务（.sys 已失效）。
+            orphan_names = {d["service_name"].lower() for d in items}
+            for orphan in drivers.list_orphan_driver_services():
+                if orphan["service_name"].lower() not in orphan_names:
+                    items.append(orphan)
+            items.sort(key=lambda d: (drivers.VERDICT_ORDER.get(d["verdict"], 9), d["name"]))
         except Exception:  # noqa: BLE001
             items = []
         self.done.emit(items)
@@ -301,8 +307,12 @@ class _DriverRemoveWorker(QObject):
                 entry["service"] = svc_name
                 entry["svc_msg"] = msg
             # 2) 删驱动文件本体：交给拖拽流程（停占用进程 + 覆写删 + 删不掉登记重启删）。
+            # 残留服务（orphan）对应的 .sys 已不存在，只清服务、不再走文件删除。
             path = d.get("path") or ""
-            if path:
+            if d.get("orphan"):
+                entry["file"] = "missing"
+                entry["file_msg"] = "驱动文件已不存在，无需删除文件，仅清理残留服务。"
+            elif path:
                 try:
                     res = droptarget.close_and_drop([path], self.self_pid)
                     r = res[0] if res else {}

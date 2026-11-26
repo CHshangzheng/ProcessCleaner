@@ -203,6 +203,45 @@ def _still_alive(pid):
         return False
 
 
+# 允许登记重启删除的散落位置（软件安装目录、Program Files 不碰本体）。
+_CLEANABLE_LOC_HINTS = (
+    "\\temp\\",
+    "\\downloads\\",
+    "\\desktop\\",
+    "\\appdata\\local\\temp\\",
+)
+
+
+def _candidate_reboot_delete(exe, self_pid):
+    """判断结束后的进程是否属于可登记重启删除的残留程序。
+
+    保守口径（避免误删用户自己下载并保留的绿色软件）：
+        - 只针对命中已知捆绑/广告家族的进程；
+        - 只在临时、下载、桌面这类散落位置；
+        - 受保护目录、工具自身目录、安全软件一律不登记。
+    返回可登记的路径或 None。
+    """
+    if not exe or not os.path.isfile(exe):
+        return None
+    low = exe.lower()
+    if not low.endswith((".exe", ".bat", ".cmd")):
+        return None
+    name = os.path.basename(exe)
+    if not risk.family_tag(name):
+        return None
+    for prefix in config.PROTECTED_PATH_PREFIXES:
+        if low.startswith(config.normalize_path(prefix).lower()):
+            return None
+    if low.startswith(config.normalize_path(ROOT).lower()):
+        return None
+    if not any(h in low for h in _CLEANABLE_LOC_HINTS):
+        return None
+    protected, _reason = risk.is_protected(name, exe, 0, self_pid)
+    if protected:
+        return None
+    return exe
+
+
 def _terminate_descendants(pid, self_pid):
     """结束目标进程的整棵子进程树（先孙后子）。
 
@@ -346,9 +385,28 @@ def terminate_one(info, self_pid):
     # 主进程已退出：一并清掉它的子进程树，减少被守护子进程重新拉起。
     if status == "ended" and not _still_alive(info.pid):
         _terminate_descendants(info.pid, self_pid)
+        # 家族进程若残留散落在临时/下载/桌面目录，登记重启后删除，防止重新运行。
+        candidate = _candidate_reboot_delete(info.exe, self_pid)
+        if candidate:
+            try:
+                from . import droptarget  # 延迟导入，避免模块间循环依赖
+                scheduled, _failed = droptarget._schedule_reboot_delete([candidate])
+                if scheduled:
+                    status = "ended"
+                    reason = reason + "；残留程序已登记重启后删除"
+                    result_scheduled = True
+                else:
+                    result_scheduled = False
+            except Exception as exc:  # noqa: BLE001
+                _log(f"登记重启删除失败 {candidate}：{exc}")
+                result_scheduled = False
+        else:
+            result_scheduled = False
+    else:
+        result_scheduled = False
 
     result = {"pid": info.pid, "name": info.name, "status": status,
-              "reason": reason, "error": last_error}
+              "reason": reason, "error": last_error, "scheduled_delete": result_scheduled}
     _log(f"结束 {info.name}({info.pid}) → {status} {reason} {last_error or ''}")
     return result
 

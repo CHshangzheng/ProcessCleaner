@@ -265,6 +265,7 @@ def _scan_services():
         binpath = svc.get("binpath", "") or ""
         fam = _family_of(display, binpath) or _family_of(name, binpath)
         norm = config.normalize_path(binpath)
+        missing = services.binpath_missing(binpath)
         key = f"service:{name}"
 
         if fam:
@@ -272,6 +273,12 @@ def _scan_services():
                 "kind": "服务", "level": RISK_RED, "key": key,
                 "name": display or name, "pid": None, "path": binpath,
                 "reason": f"服务命中{fam}家族，建议核对。",
+            })
+        elif missing:
+            findings.append({
+                "kind": "服务", "level": RISK_AMBER, "key": key,
+                "name": display or name, "pid": None, "path": binpath,
+                "reason": "服务登记还在，但对应的程序文件已经不存在，多半是卸载残留服务，建议核对后清理。",
             })
         elif binpath and _suspicious_loc(norm):
             findings.append({
@@ -304,17 +311,28 @@ def _scan_tasks():
         data = [data]
     for task in data:
         name = task.get("Name", "") or ""
-        cmd = f"{task.get('Exec','')} {task.get('Args','')}".strip()
+        exec_path = (task.get("Exec", "") or "").strip()
+        args = (task.get("Args", "") or "").strip()
+        cmd = f"{exec_path} {args}".strip()
         if not cmd:
             continue
         fam = _family_of(name, cmd)
         norm = config.normalize_path(cmd)
         key = f"task:{task.get('Path','')}:{name}"
+        # 可执行文件是否已不存在（剥离参数后核对）。
+        exe = exec_path.strip('"')
+        exe_exists = (not exe) or os.path.exists(exe)
         if fam:
             findings.append({
                 "kind": "计划任务", "level": RISK_RED, "key": key,
                 "name": name, "pid": None, "path": cmd,
                 "reason": f"计划任务命中{fam}家族，建议核对。",
+            })
+        elif exe and not exe_exists:
+            findings.append({
+                "kind": "计划任务", "level": RISK_AMBER, "key": key,
+                "name": name, "pid": None, "path": cmd,
+                "reason": "计划任务指向的程序已经不存在，多半是卸载残留任务，建议核对后清理。",
             })
         elif _suspicious_loc(norm):
             findings.append({

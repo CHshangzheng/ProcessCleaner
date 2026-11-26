@@ -57,47 +57,6 @@ python -m app.main
 > exe 启动即经 UAC 提权为管理员；若在 UAC 框选了“否”，程序会以普通权限运行，
 > 结束受保护进程或执行极限清理时会如实提示“权限不足”。
 
-## 从源码构建
-
-### 1. 准备环境
-
-- Windows 10/11，Python 3.10+（安装时勾选 *Add Python to PATH*）；
-- 安装依赖：
-
-```bat
-pip install -r requirements.txt
-```
-
-### 2.（可选）编译 C++ 加速核心
-
-需要 MSYS2 ucrt64 工具链里的 g++；**不编译也能跑**，程序会自动回退到 psutil 慢速实现。
-
-```powershell
-powershell -ExecutionPolicy Bypass -File .\native\build.ps1
-```
-
-### 3. 源码直接运行（调试用）
-
-```bat
-python run.py
-```
-
-### 4.（可选）打包成单文件 exe
-
-需要 Nuitka 与 MinGW/g++：
-
-```bat
-pip install nuitka
-python -m nuitka --onefile --enable-plugin=pyside6 --mingw64 ^
-  --windows-console-mode=disable --windows-uac-admin ^
-  --output-dir=build --output-filename=ProcessCleaner.exe ^
-  --include-data-files=app/fastcore.dll=fastcore.dll ^
-  --include-data-files=app/icons/app.ico=icons/app.ico ^
-  --windows-icon-from-ico=app/icons/app.ico run.py
-```
-
-打包产物在 `build\ProcessCleaner.exe`，单文件、免安装，双击经 UAC 提权后运行。
-
 ## 目录结构
 
 ```
@@ -127,7 +86,7 @@ ProcessCleanerApp/
 ├─ logs/                   # 操作日志（运行时生成）
 ├─ snapshots/              # 结束前快照 JSONL（运行时生成）
 ├─ run.py                  # 打包 / 源码运行入口
-├─ （打包产物 ProcessCleaner.exe 不入库，按上面“从源码构建”生成）
+├─ ProcessCleaner.exe       # 打包产物（单文件，双击运行）
 ├─ requirements.txt
 └─ 启动.cmd
 ```
