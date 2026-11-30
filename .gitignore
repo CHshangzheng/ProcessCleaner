@@ -6,3 +6,5 @@ build/
 dist/
 *.spec
 app/fastcore.dll
+*.exe
+release/
