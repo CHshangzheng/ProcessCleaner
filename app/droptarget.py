@@ -63,7 +63,7 @@ def _rm_dll():
 
 
 def _rm_find_lockers(resources):
-    '''返回占用 resources 中任一文件的进程：list[dict(pid,name,type,critical)]。
+    '''返回占用 resources 中任一文件的进程：list[dict(pid,name,app_type,critical)]。
 
     会话起不来或枚举失败时返回空列表——按“没查到占用”处理，不影响后续删除尝试。
     '''
@@ -71,65 +71,43 @@ def _rm_find_lockers(resources):
     if rm is None or not resources:
         return []
     resources = resources[:_RM_MAX_RESOURCES]
-    rm.RmStartSession.argtypes = [
-        ctypes.POINTER(wintypes.DWORD),
-        wintypes.DWORD,
-        wintypes.LPCWSTR]
-    rm.RmRegisterResources.argtypes = [
-        wintypes.DWORD,
-        wintypes.UINT,
-        ctypes.POINTER(wintypes.LPCWSTR),
-        wintypes.UINT,
-        ctypes.POINTER(_RM_UNIQUE_PROCESS),
-        wintypes.UINT,
-        ctypes.POINTER(wintypes.LPCWSTR)]
-    rm.RmGetList.argtypes = [
-        wintypes.DWORD,
-        ctypes.POINTER(wintypes.UINT),
-        ctypes.POINTER(wintypes.UINT),
-        ctypes.POINTER(_RM_PROCESS_INFO),
-        ctypes.POINTER(wintypes.DWORD)]
-    rm.RmEndSession.argtypes = [
-        wintypes.DWORD]
+
     session = wintypes.DWORD(0)
     key = ctypes.create_unicode_buffer(33)
-    
+    if rm.RmStartSession(byref(session), 0, key) != _RM_ERROR_SUCCESS:
+        return []
     try:
-        if rm.RmStartSession(byref(session), 0, key) != _RM_ERROR_SUCCESS:
+        files = (wintypes.LPCWSTR * len(resources))(*resources)
+        if rm.RmRegisterResources(session.value, len(resources), files,
+                                   0, None, 0, None) != _RM_ERROR_SUCCESS:
             return []
-        
-        try:
-            files = wintypes.LPCWSTR * len(resources)(*resources)
-            if rm.RmRegisterResources(session, len(resources), files, 0, None, 0, None) != _RM_ERROR_SUCCESS:
-                pass
-        finally:
-            return None
-            needed = wintypes.UINT(0)
-            count = wintypes.UINT(0)
-            info = None
-            for _ in range(6):
-                reboot = wintypes.DWORD(0)
-                rv = rm.RmGetList(session, byref(needed), byref(count), info, byref(reboot))
-                if rv == _RM_ERROR_SUCCESS:
-                    break
-                if rv != _RM_ERROR_MORE_DATA:
-                    pass
-                return None
-                info = _RM_PROCESS_INFO * needed.value()
-            return None
-            lockers = []
-            for i in range(count.value):
-                item = info[i]
-                lockers.append({
-                    'pid': int(item.Process.dwProcessId),
-                    'name': item.strAppName or '',
-                    'app_type': int(item.ApplicationType),
-                    'critical': int(item.ApplicationType) == _RM_APP_CRITICAL })
-            return lockers
-            rm.RmEndSession(session)
-
+        needed = wintypes.UINT(0)
+        count = wintypes.UINT(0)
+        reboot = wintypes.DWORD(0)
+        rv = rm.RmGetList(session.value, byref(needed), byref(count), None, byref(reboot))
+        if rv not in (_RM_ERROR_SUCCESS, _RM_ERROR_MORE_DATA) or needed.value == 0:
+            return []
+        infos = (_RM_PROCESS_INFO * needed.value)()
+        count = wintypes.UINT(needed.value)
+        rv = rm.RmGetList(session.value, byref(needed), byref(count), infos, byref(reboot))
+        if rv != _RM_ERROR_SUCCESS:
+            return []
+        lockers = []
+        for i in range(count.value):
+            item = infos[i]
+            lockers.append({
+                'pid': int(item.Process.dwProcessId),
+                'name': item.strAppName or '',
+                'app_type': int(item.ApplicationType),
+                'critical': int(item.ApplicationType) == _RM_APP_CRITICAL })
+        return lockers
     except Exception:
         return []
+    finally:
+        try:
+            rm.RmEndSession(session.value)
+        except Exception:
+            pass
 
 
 
@@ -233,6 +211,29 @@ def _match_processes_under(target_dir):
                     hit = True
                     break
         if hit:
+            matched.append(proc)
+    return matched
+
+
+def _match_by_image_names(target_dir):
+    '''按目录内 exe 的映像名匹配进程：互守护进程 exe 路径被迁移或改名时，
+    仍按映像名命中；受保护进程在结束前由 risk 口径再次过滤。'''
+    image_names = set()
+    try:
+        for f in _collect_files(target_dir):
+            if f.lower().endswith('.exe'):
+                image_names.add(os.path.basename(f).lower())
+    except Exception:
+        return []
+    if not image_names:
+        return []
+    matched = []
+    for proc in psutil.process_iter():
+        try:
+            name = (proc.name() or '').lower()
+        except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.ZombieProcess, OSError):
+            continue
+        if name in image_names:
             matched.append(proc)
     return matched
 
@@ -350,7 +351,6 @@ def _clear_ads(path):
 
     只作用于当前这个文件；流枚举失败或不存在备用流时静默返回。
     '''
-    
     try:
         k32 = ctypes.windll.kernel32
         k32.FindFirstStreamW.argtypes = [
@@ -362,32 +362,26 @@ def _clear_ads(path):
         k32.FindNextStreamW.argtypes = [
             wintypes.HANDLE,
             ctypes.POINTER(_WIN32_FIND_STREAM_DATA)]
-        k32.FindClose.argtypes = [
-            wintypes.HANDLE]
+        k32.FindClose.argtypes = [wintypes.HANDLE]
         data = _WIN32_FIND_STREAM_DATA()
         handle = k32.FindFirstStreamW(path, 0, byref(data), 0)
         if not handle or handle == wintypes.HANDLE(-1):
             return None
-        
         try:
             while True:
                 name = (data.cStreamName or '').strip()
                 if name.lower() != '::$data' and ':' in name:
                     parts = name.split(':')
                     if len(parts) >= 2 and parts[1]:
-                        ads_path = f'''{path}:{parts[1]}'''
-                        
+                        ads_path = f'{path}:{parts[1]}'
                         try:
                             k32.DeleteFileW(_long_path(ads_path))
                         except Exception:
                             pass
-
                 if not k32.FindNextStreamW(handle, byref(data)):
                     break
         finally:
-            return None
             k32.FindClose(handle)
-
     except Exception:
         return None
 
@@ -522,17 +516,14 @@ def _try_rename_temp(path):
     d = os.path.dirname(path)
     stem = os.path.splitext(os.path.basename(path))[0]
     for _ in range(5):
-        new = os.path.join(d, f'''.{stem}.{random.randrange(1048576):x}{_DEL_SUFFIX}''')
-        
+        new = os.path.join(d, f'.{stem}.{random.randrange(1048576):x}{_DEL_SUFFIX}')
         try:
             os.rename(path, new)
         except Exception:
             time.sleep(0.02)
             continue
-        else:
-            return None
-
-        return None
+        return new
+    return None
 
 
 def _remove_file(path, failed):
@@ -586,32 +577,26 @@ def _delete_target(path, is_dir):
         (files, dirs) = _collect_tree(path)
         for f in files:
             _remove_file(f, failed)
-        for d in sorted(dirs, key = len, reverse = True):
+        for d in sorted(dirs, key=len, reverse=True):
             _reset_attrs(d)
-            
             try:
                 os.rmdir(_long_path(d))
-                continue
             except Exception:
                 failed.append(d)
-                continue
+        _reset_attrs(path)
+        try:
+            os.rmdir(_long_path(path))
+        except Exception:
+            failed.append(path)
+        if not os.path.exists(path):
+            return ('deleted', '已删除', [])
+        return ('partial', '部分文件被占用或受保护，未删干净', _list_tree(path))
 
-            _reset_attrs(path)
-            
-            try:
-                os.rmdir(_long_path(path))
-            except Exception:
-                failed.append(path)
-
-            if not os.path.exists(path):
-                return ('deleted', '已删除', [])
-            return ('partial', '部分文件被占用或受保护，未删干净', _list_tree(path))
-            if _remove_file(path, failed):
-                return ('deleted', '已删除', [])
-            if not os.path.exists(path):
-                return ('missing', '已不存在', [])
-            return ('delete_failed', '权限不足：文件被占用或受保护', failed or [
-                path])
+    if _remove_file(path, failed):
+        return ('deleted', '已删除', [])
+    if not os.path.exists(path):
+        return ('missing', '已不存在', [])
+    return ('delete_failed', '权限不足：文件被占用或受保护', failed or [path])
 
 _MOVEFILE_DELAY_UNTIL_REBOOT = 4
 
@@ -643,7 +628,10 @@ def _schedule_reboot_delete(items):
     for p in items:
         if not p:
             continue
-        dirs if os.path.isdir(p) else files.append(p)
+        if os.path.isdir(p):
+            dirs.append(p)
+        else:
+            files.append(p)
     files.sort(key = (lambda x: -len(x)))
     dirs.sort(key = (lambda x: -len(x)))
     for p in files + dirs:
@@ -751,6 +739,11 @@ def close_and_drop(file_paths, self_pid):
                     'reason': msg })
         if lookup_is_dir:
             procs = _match_processes_under(lookup)
+            existing = {p.pid for p in procs}
+            for p in _match_by_image_names(lookup):
+                if p.pid not in existing:
+                    existing.add(p.pid)
+                    procs.append(p)
         else:
             procs = _match_process_by_file(lookup)
         rm_lockers = _rm_find_lockers(_collect_files(lookup))
@@ -801,6 +794,18 @@ def close_and_drop(file_paths, self_pid):
                 'name': r['name'],
                 'status': r['status'],
                 'reason': r['reason'] })
+        # 结束后复查：已结束但又自行复活的进程如实标注，不反复空转
+        for rec_proc in rec['procs']:
+            if rec_proc['status'] != 'ended':
+                continue
+            pid = rec_proc['pid']
+            try:
+                if psutil.pid_exists(pid):
+                    rec_proc['status'] = 'revived'
+                    rec_proc['reason'] = (rec_proc['reason'] + '；结束后又自行复活').strip('；')
+                    denied_procs += 1
+            except Exception:
+                pass
         for item in services.match_startup(lookup, stem):
             (ok_k, msg) = services.delete_startup_value(item)
             rec['startups'].append({
