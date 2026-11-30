@@ -527,7 +527,7 @@ def _try_rename_temp(path):
 
 
 def _remove_file(path, failed):
-    """先覆写再删；删不掉先试改名到临时名再删。成功返回 True。"""
+    """先普通删除尝试；删不掉则夺权 → 大块覆写随机乱码截断 → 再删；最后改名兜底。"""
     if os.path.islink(path) or _is_reparse(path):
         try:
             os.remove(_long_path(path))
@@ -536,9 +536,8 @@ def _remove_file(path, failed):
             failed.append(path)
             return False
 
-    _shred_file(path)
+    # 第一步：先尝试普通删除（清只读/隐藏/系统属性后直接删）
     _reset_attrs(path)
-
     try:
         os.chmod(path, stat.S_IWRITE | stat.S_IREAD)
         os.remove(_long_path(path))
@@ -546,21 +545,29 @@ def _remove_file(path, failed):
     except FileNotFoundError:
         return True
     except Exception:
-        _grant_full_control(path)
-        _reset_attrs(path)
-        try:
-            os.chmod(path, stat.S_IWRITE | stat.S_IREAD)
-            os.remove(_long_path(path))
-            return True
-        except Exception:
-            new = _try_rename_temp(path)
-            if new:
-                try:
-                    os.remove(_long_path(new))
-                    return True
-                except Exception:
-                    failed.append(new)
-                    return False
+        pass
+
+    # 第二步：普通删除失败 → 先夺取所有权并授予完全控制
+    _grant_full_control(path)
+    _reset_attrs(path)
+    # 第三步：按大块覆写随机乱码（末遍补 0 并补满簇尾空隙），再截断为 0
+    _shred_file(path)
+    _reset_attrs(path)
+
+    try:
+        os.chmod(path, stat.S_IWRITE | stat.S_IREAD)
+        os.remove(_long_path(path))
+        return True
+    except Exception:
+        # 兜底：改名到临时名再删
+        new = _try_rename_temp(path)
+        if new:
+            try:
+                os.remove(_long_path(new))
+                return True
+            except Exception:
+                failed.append(new)
+                return False
         failed.append(path)
         return False
 
