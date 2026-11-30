@@ -28,18 +28,34 @@ def stem_of(name):
     return os.path.splitext(os.path.basename(name))[0].lower()
 
 
-def family_tag(name):
-    '''命中捆绑/广告家族返回家族名，否则 None。'''
+def _match_families(name, families):
+    '''在给定家族表里按前缀/子串命中，返回家族名，否则 None。'''
     low = (name or '').lower()
     if not low:
         return None
-    for fam in config.JUNK_FAMILIES:
+    for fam in families:
         for pre in fam.get('prefixes', []):
             if low.startswith(pre.lower()):
                 return fam['name']
         for sub in fam.get('contains', []):
             if sub.lower() in low:
                 return fam['name']
+    return None
+
+
+def family_tag(name):
+    '''命中捆绑/广告家族返回家族名，否则 None。'''
+    return _match_families(name, config.JUNK_FAMILIES)
+
+
+def miner_tag(name):
+    '''命中已知后台挖矿程序返回家族名，否则 None。'''
+    return _match_families(name, config.MINER_FAMILIES)
+
+
+def malware_tag(name):
+    '''命中木马/盗号/远控/按键记录嫌疑返回家族名，否则 None。'''
+    return _match_families(name, config.MALWARE_FAMILIES)
 
 
 def is_protected(name, path, pid, self_pid):
@@ -123,9 +139,15 @@ def evaluate(name, path, pid, self_pid, cpu_percent = 0.0, has_window = False):
     '''
     (protected, reason) = is_protected(name, path, pid, self_pid)
     family = family_tag(name)
+    miner = miner_tag(name)
+    malware = malware_tag(name)
     tags = []
     if family:
         tags.append(family)
+    if miner:
+        tags.append(miner)
+    if malware:
+        tags.append(malware)
     norm = config.normalize_path(path)
     in_program_files = '/program files/' in norm
     path_suspicious = any(( k.replace('\\', '/') in norm for k in config.SUSPICIOUS_PATH_KEYWORDS )) and not in_program_files
@@ -139,31 +161,47 @@ def evaluate(name, path, pid, self_pid, cpu_percent = 0.0, has_window = False):
         verdict = VERDICT_KEEP
         advice = _PROTECT_ADVICE.get(reason, '受保护程序，别动。')
         risk = '受保护'
+        category = categorize(name, family, has_window, protected, reason)
     elif restricted:
         verdict = VERDICT_KEEP
         advice = '取不到程序路径，为安全起见不允许结束。'
         risk = '信息受限'
+        category = config.CATEGORY_UNKNOWN
     elif has_window:
         verdict = VERDICT_KEEP
         advice = '这个程序正开着窗口在用，先别关，以免影响手头操作。'
         risk = '正在使用'
+        category = categorize(name, family, has_window, protected, reason)
+    elif malware:
+        verdict = VERDICT_CHECK
+        advice = f'''命中{malware}特征，可能是盗号/远控/按键记录程序；先核对来源，必要时用杀毒软件全盘扫描，确认后再处置。'''
+        risk = '可疑·木马盗号'
+        category = config.CATEGORY_MALWARE
+    elif miner:
+        verdict = VERDICT_CLOSE
+        advice = f'''命中{miner}特征，疑似后台挖矿程序；确认不是你自己运行的矿机后可关闭。'''
+        risk = '可疑·后台挖矿'
+        category = config.CATEGORY_MINER
     elif family:
         verdict = VERDICT_CLOSE
         advice = f'''疑似{family}后台/广告捆绑程序，可考虑关闭。'''
         risk = '可疑·捆绑家族'
+        category = config.CATEGORY_ADWARE
     elif path_suspicious:
         verdict = VERDICT_CHECK
         advice = '装在临时目录或下载目录，身份不明，建议核对后再决定。'
         risk = '需核对'
+        category = categorize(name, family, has_window, protected, reason)
     elif high_cpu:
         verdict = VERDICT_CHECK
         advice = 'CPU 占用偏高，建议先核对它是什么程序。'
         risk = '占用偏高'
+        category = categorize(name, family, has_window, protected, reason)
     else:
         verdict = VERDICT_NORMAL
         advice = '普通后台程序，拿不准就先别关。'
         risk = '正常'
-    category = categorize(name, family, has_window, protected, reason)
+        category = categorize(name, family, has_window, protected, reason)
     return {
         'protected': protected,
         'protect_reason': reason,

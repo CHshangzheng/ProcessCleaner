@@ -128,6 +128,37 @@ JUNK_FAMILIES = [
             '高速下载器',
             '捆绑器',
             '推广下载'] }]
+
+# 后台挖矿程序：按已知挖矿程序映像名/协议特征保守命中，完整名优先，避免误报。
+MINER_FAMILIES = [
+    {
+        'name': '后台挖矿程序',
+        'prefixes': [
+            'xmrig', 'cpuminer', 'minerd', 'nanominer', 'phoenixminer',
+            'teamredminer', 'lolminer', 'ethminer', 'gminer', 'bfgminer',
+            'cgminer', 'srbminer', 'nbminer', 'nheqminer', 'castxmr',
+            'wolfminer', 'xmr-stak', 'monerod', 'cryptominer', 'minerxmr'],
+        'contains': [
+            'cryptonight', 'randomx', 'stratum+tcp', 'monero', 'xmr-',
+            'xmrig', 'phoenixminer', 'teamredminer', 'lolminer', 'ethminer',
+            'bfgminer', 'cgminer', 'nbminer', 'srbminer'] }]
+
+# 木马/盗号/远控/按键记录嫌疑：只打“嫌疑”标签，是否处置由用户确认。
+MALWARE_FAMILIES = [
+    {
+        'name': '木马/盗号嫌疑',
+        'prefixes': [
+            'keylogger', 'keylog', 'stealer', 'infostealer', 'trojan',
+            'backdoor', 'ransomware', 'grabber', 'remoteaccess',
+            'remoteadmin', 'inject', 'payload', 'spyware', 'sniffer',
+            'credentialstealer', 'hookdll', 'exploit', 'keygen', 'crack',
+            'hacktool', 'passwordstealer', 'redline', 'njrat', 'gh0st',
+            'darkcomet', 'poisonivy', 'ratclient'],
+        'contains': [
+            'keylogger', 'keylog', 'stealer', 'trojan', 'backdoor',
+            'ransomware', 'infostealer', 'credentialstealer', 'token grab',
+            'clipboard hijack', 'passwordstealer', 'redline', 'njrat',
+            'darkcomet', 'poisonivy'] }]
 SECURITY_PATH_KEYWORDS = ('/huorong/', '/360/', '/qihoo/', '/kingsoft/', '/kxe/', '/avast/', '/avg/', '/kaspersky/', '/mcafee/')
 IME_NAME_SUBSTR = ('sgtool', 'ime', 'ctfmon', 'sogou', 'baiduime')
 IME_PATH_KEYWORDS = ('/sogouinput/', '/ime/', '/method/')
@@ -140,6 +171,8 @@ CATEGORY_DOWNLOAD = '下载/更新'
 CATEGORY_CLOUD = '云盘同步'
 CATEGORY_DRIVER = '驱动/硬件'
 CATEGORY_ADWARE = '捆绑广告'
+CATEGORY_MINER = '挖矿嫌疑'
+CATEGORY_MALWARE = '木马/盗号嫌疑'
 CATEGORY_DESKTOP = '桌面程序'
 CATEGORY_BACKGROUND = '后台服务'
 CATEGORY_UNKNOWN = '待核对'

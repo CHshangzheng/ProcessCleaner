@@ -48,6 +48,22 @@ def _family_of(name, path = ''):
     return risk.family_tag(base)
 
 
+def _miner_of(name, path = ''):
+    '''命中后台挖矿程序返回家族名，否则 None。'''
+    hit = risk.miner_tag(name or '')
+    if hit:
+        return hit
+    return risk.miner_tag(os.path.basename((path or '').lower()))
+
+
+def _malware_of(name, path = ''):
+    '''命中木马/盗号/远控嫌疑返回家族名，否则 None。'''
+    hit = risk.malware_tag(name or '')
+    if hit:
+        return hit
+    return risk.malware_tag(os.path.basename((path or '').lower()))
+
+
 def _double_ext(filename):
     '''判断是不是「报表.txt.exe」这类双重扩展名伪装。'''
     parts = (filename or '').lower().split('.')
@@ -106,7 +122,29 @@ def _scan_processes(self_pid):
             continue
         norm = config.normalize_path(info.exe)
         fam = info.family or _family_of(info.name, info.exe)
+        miner = risk.miner_tag(info.name) or risk.miner_tag(info.exe)
+        malware = risk.malware_tag(info.name) or risk.malware_tag(info.exe)
         key = f'''proc:{info.pid}:{norm}'''
+        if malware:
+            findings.append({
+                'kind': '进程',
+                'level': RISK_RED,
+                'key': key,
+                'name': info.name,
+                'pid': info.pid,
+                'path': info.exe,
+                'reason': '命中木马/盗号/远控/按键记录嫌疑特征，建议先核对来源，必要时用杀毒软件全盘扫描。' })
+            continue
+        if miner:
+            findings.append({
+                'kind': '进程',
+                'level': RISK_RED,
+                'key': key,
+                'name': info.name,
+                'pid': info.pid,
+                'path': info.exe,
+                'reason': '命中后台挖矿程序特征，疑似偷偷占用电脑挖矿；确认不是自己运行的矿机后再处置。' })
+            continue
         if fam:
             findings.append({
                 'kind': '进程',
@@ -175,8 +213,28 @@ def _scan_files():
                 full = os.path.join(dirpath, fn)
                 if ext == '.lnk':
                     target = droptarget.resolve_lnk(full)
+                    mal = _malware_of(fn, target or full)
+                    mnr = _miner_of(fn, target or full)
                     fam = _family_of(fn, target or full)
-                    if fam:
+                    if mal:
+                        findings.append({
+                            'kind': '快捷方式',
+                            'level': RISK_RED,
+                            'key': f'''lnk:{config.normalize_path(full)}''',
+                            'name': fn,
+                            'pid': None,
+                            'path': target or full,
+                            'reason': '快捷方式指向木马/盗号嫌疑程序，建议核对来源，必要时全盘扫描。' })
+                    elif mnr:
+                        findings.append({
+                            'kind': '快捷方式',
+                            'level': RISK_RED,
+                            'key': f'''lnk:{config.normalize_path(full)}''',
+                            'name': fn,
+                            'pid': None,
+                            'path': target or full,
+                            'reason': '快捷方式指向挖矿程序，建议核对来源。' })
+                    elif fam:
                         findings.append({
                             'kind': '快捷方式',
                             'level': RISK_RED,
@@ -199,8 +257,22 @@ def _scan_files():
                 norm = config.normalize_path(full)
                 if self_name and self_name in norm:
                     continue
+                mal = _malware_of(fn, full)
+                mnr = _miner_of(fn, full)
                 fam = _family_of(fn, full)
                 key = f'''file:{norm}'''
+                if mal:
+                    reason = '文件名命中木马/盗号/远控嫌疑特征，先查来源再运行，必要时全盘扫描。'
+                    findings.append({
+                        'kind': '文件', 'level': RISK_RED, 'key': key,
+                        'name': fn, 'pid': None, 'path': full, 'reason': reason })
+                    continue
+                if mnr:
+                    reason = '文件名命中挖矿程序特征，先查来源再运行。'
+                    findings.append({
+                        'kind': '文件', 'level': RISK_RED, 'key': key,
+                        'name': fn, 'pid': None, 'path': full, 'reason': reason })
+                    continue
                 if _double_ext(fn) or fam:
                     reason = '伪装成文档的可执行文件，建议先查来源再运行。' if _double_ext(fn) else f'''文件名命中{fam}家族，建议核对。'''
                     findings.append({
@@ -235,8 +307,30 @@ def _scan_startups():
         cmd = item.get('command', '') or ''
         name = item.get('value_name', '') or ''
         norm = config.normalize_path(cmd)
+        mal = _malware_of(name, cmd)
+        mnr = _miner_of(name, cmd)
         fam = _family_of(name, cmd)
         key = f'''startup:{item['root']}:{name}'''
+        if mal:
+            findings.append({
+                'kind': '自启项',
+                'level': RISK_RED,
+                'key': key,
+                'name': name,
+                'pid': None,
+                'path': cmd,
+                'reason': '开机自启命中木马/盗号嫌疑特征，建议核对，必要时全盘扫描。' })
+            continue
+        if mnr:
+            findings.append({
+                'kind': '自启项',
+                'level': RISK_RED,
+                'key': key,
+                'name': name,
+                'pid': None,
+                'path': cmd,
+                'reason': '开机自启命中挖矿程序特征，建议核对。' })
+            continue
         if fam:
             findings.append({
                 'kind': '自启项',
@@ -282,9 +376,31 @@ def _scan_services():
             continue
         display = svc.get('display_name', '') or ''
         binpath = svc.get('binpath', '') or ''
+        mal = _malware_of(display, binpath) or _malware_of(name, binpath)
+        mnr = _miner_of(display, binpath) or _miner_of(name, binpath)
         fam = _family_of(display, binpath) or _family_of(name, binpath)
         norm = config.normalize_path(binpath)
         key = f'''service:{name}'''
+        if mal:
+            findings.append({
+                'kind': '服务',
+                'level': RISK_RED,
+                'key': key,
+                'name': display or name,
+                'pid': None,
+                'path': binpath,
+                'reason': '服务命中木马/盗号嫌疑特征，建议核对，必要时全盘扫描。' })
+            continue
+        if mnr:
+            findings.append({
+                'kind': '服务',
+                'level': RISK_RED,
+                'key': key,
+                'name': display or name,
+                'pid': None,
+                'path': binpath,
+                'reason': '服务命中挖矿程序特征，建议核对。' })
+            continue
         if fam:
             findings.append({
                 'kind': '服务',
@@ -330,9 +446,31 @@ def _scan_tasks():
         cmd = f'''{task.get('Exec', '')} {task.get('Args', '')}'''.strip()
         if not cmd:
             continue
+        mal = _malware_of(name, cmd)
+        mnr = _miner_of(name, cmd)
         fam = _family_of(name, cmd)
         norm = config.normalize_path(cmd)
         key = f'''task:{task.get('Path', '')}:{name}'''
+        if mal:
+            findings.append({
+                'kind': '计划任务',
+                'level': RISK_RED,
+                'key': key,
+                'name': name,
+                'pid': None,
+                'path': cmd,
+                'reason': '计划任务命中木马/盗号嫌疑特征，建议核对，必要时全盘扫描。' })
+            continue
+        if mnr:
+            findings.append({
+                'kind': '计划任务',
+                'level': RISK_RED,
+                'key': key,
+                'name': name,
+                'pid': None,
+                'path': cmd,
+                'reason': '计划任务命中挖矿程序特征，建议核对。' })
+            continue
         if fam:
             findings.append({
                 'kind': '计划任务',
