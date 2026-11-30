@@ -415,29 +415,28 @@ def _browser_ext_roots():
     local = os.environ.get('LOCALAPPDATA', '')
     roaming = os.environ.get('APPDATA', '')
     roots = []
-    for ud in (os.path.join(local, 'Google', 'Chrome', 'User Data'), os.path.join(local, 'Microsoft', 'Edge', 'User Data'), os.path.join(local, 'BraveSoftware', 'Brave-Browser', 'User Data')):
+    chromium = (
+        os.path.join(local, 'Google', 'Chrome', 'User Data'),
+        os.path.join(local, 'Microsoft', 'Edge', 'User Data'),
+        os.path.join(local, 'BraveSoftware', 'Brave-Browser', 'User Data'),
+    )
+    for ud in chromium:
         if not os.path.isdir(ud):
             continue
-        
         try:
             for prof in os.listdir(ud):
                 if prof == 'Default' or prof.startswith('Profile '):
                     roots.append(os.path.join(ud, prof, 'Extensions'))
-            continue
         except OSError:
             continue
-
-        ff = os.path.join(roaming, 'Mozilla', 'Firefox', 'Profiles')
-        if os.path.isdir(ff):
-            
-            try:
-                for prof in os.listdir(ff):
-                    roots.append(os.path.join(ff, prof, 'extensions'))
-            except OSError:
-                pass
-
-            return roots
-        return roots
+    ff = os.path.join(roaming, 'Mozilla', 'Firefox', 'Profiles')
+    if os.path.isdir(ff):
+        try:
+            for prof in os.listdir(ff):
+                roots.append(os.path.join(ff, prof, 'extensions'))
+        except OSError:
+            pass
+    return roots
 
 
 def _scan_browser_extensions():
@@ -492,6 +491,9 @@ def _scan_url_protocol():
             elif not is_browser:
                 level = RISK_AMBER
                 reason = f'''{proto} 协议打开命令不是常见浏览器：{cmd}；建议核对是否被篡改。'''
+            else:
+                # 常见浏览器且无家族命中，属白名单，不记录
+                continue
             
             out.append({
                 'kind': '协议劫持',

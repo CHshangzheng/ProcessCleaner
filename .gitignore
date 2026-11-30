@@ -7,3 +7,4 @@ dist/
 *.spec
 app/fastcore.dll
 app.bak-*/
+*.bak-*

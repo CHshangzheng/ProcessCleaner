@@ -356,19 +356,17 @@ def scan_rule(rule):
             if not pattern:
                 continue
             for f in glob.glob(pattern):
-                
                 try:
                     size += os.path.getsize(f)
                     items += 1
                     existing.append(f)
-                    continue
                 except OSError:
                     continue
-
-                if kind == 'recycle':
-                    size += _recycle_size()
-                    items += 1
-                    existing.append('回收站')
+            continue
+        if kind == 'recycle':
+            size += _recycle_size()
+            items += 1
+            existing.append('回收站')
     return {
         'id': rule['id'],
         'name': rule['name'],
@@ -447,18 +445,30 @@ def _clear_dir_contents(path):
                 if sz < 0:
                     sz = 0
                 (n, f) = fastcore.delete_tree(entry.path)
+                fallback_ok = False
                 if n < 0:
-                    shutil.rmtree(entry.path, onerror = _rm_error)
-                    (n, f) = (1, 0)
-                freed += sz
-                removed += n
-                failed += f
+                    # C++ 删除不可用/失败，回退 Python 递归删除；仍残留则记失败
+                    try:
+                        shutil.rmtree(entry.path, onerror = _rm_error)
+                    except Exception:
+                        pass
+                    if not os.path.lexists(entry.path):
+                        fallback_ok = True
+                if fallback_ok:
+                    removed += 1
+                    freed += sz
+                elif n < 0:
+                    failed += 1
+                else:
+                    freed += sz
+                    removed += n
+                    failed += f
             continue
         except OSError:
             failed += 1
             continue
 
-        return (freed, removed, failed)
+    return (freed, removed, failed)
 
 
 def _rm_error(func, path, _exc):
@@ -504,23 +514,21 @@ def clean_rule(rule):
             if not pattern:
                 continue
             for f in glob.glob(pattern):
-                
                 try:
                     sz = os.path.getsize(f)
                     os.chmod(f, stat.S_IWRITE | stat.S_IREAD)
                     os.remove(f)
                     freed += sz
                     removed += 1
-                    continue
                 except OSError:
                     failed += 1
-                    continue
-
-                if kind == 'recycle':
-                    if _empty_recycle_bin():
-                        removed += 1
-                        continue
-                    failed += 1
+            continue
+        if kind == 'recycle':
+            if _empty_recycle_bin():
+                removed += 1
+            else:
+                failed += 1
+            continue
     return {
         'id': rule['id'],
         'name': rule['name'],

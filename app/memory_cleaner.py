@@ -71,15 +71,12 @@ def _acquire(priv_index):
 
 
 def _release(state):
-    if not state or state.value:
-        
-        try:
-            _ntdll.RtlReleasePrivilege(state)
-            return None
-        except Exception:
-            return None
-
-        return None
+    if not state or not state.value:
+        return
+    try:
+        _ntdll.RtlReleasePrivilege(state)
+    except Exception:
+        pass
 
 
 class _PERFINFO(Structure):
@@ -200,7 +197,7 @@ def cleanup(progress = None, skip_slow = False):
     steps = []
     skipped = []
     t0 = time.time()
-    for key, label, priv in enumerate(STEPS):
+    for idx, (key, label, priv) in enumerate(STEPS):
         if skip_slow and key == 'standby_lists':
             skipped.append(label)
             if progress:

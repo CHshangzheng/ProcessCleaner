@@ -138,7 +138,7 @@ def _driver_fullpath_from_addr():
         except Exception:
             continue
 
-        return mapping
+    return mapping
 
 
 def _is_system_dir_path(path):
@@ -235,7 +235,7 @@ def list_loaded_drivers():
     返回 list[dict]，已按「可处理优先、名称」排序；每项含白话结论。
     '''
     import os
-    mapping = _driver_fullpath_from_addr()
+    mapping = _driver_fullpath_from_addr() or {}
     by_base = { }
     for _addr, p in mapping.items():
         if not p:
