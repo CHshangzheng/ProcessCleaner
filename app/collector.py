@@ -11,7 +11,7 @@ import time
 from ctypes import wintypes
 from dataclasses import dataclass, field
 import psutil
-from . import fastcore, risk
+from . import fastcore, priorities, risk
 
 @dataclass
 class ProcessInfo:
@@ -32,6 +32,9 @@ class ProcessInfo:
     verdict: str = '正常后台'
     advice: str = ''
     category: str = ''
+    priority_class: int | None = None
+    priority_label: str = '未知'
+    create_time: float = 0.0
 
 
 def _safe_call(fn, default = None):
@@ -79,8 +82,10 @@ def _build(proc, self_pid, window_pids):
     mem = _safe_call((lambda : proc.memory_info().rss), 0) or 0
     memory_mb = mem / 1024.0 / 1024.0
     has_window = proc.pid in window_pids
+    pc, _pc_err = priorities.read_priority(proc.pid)
+    ct = _safe_call(proc.create_time, 0.0) or 0.0
     verdict = risk.evaluate(name, exe, proc.pid, self_pid, cpu, has_window)
-    return ProcessInfo(pid = proc.pid, name = name, exe = exe, cmdline = cmdline, username = username, cpu_percent = round(float(cpu), 1), memory_mb = round(memory_mb, 1), protected = verdict['protected'], protect_reason = verdict['protect_reason'], family = verdict['family'], restricted = verdict['restricted'], has_window = verdict['has_window'], tags = verdict['tags'], risk = verdict['risk'], verdict = verdict['verdict'], advice = verdict['advice'], category = verdict['category'])
+    return ProcessInfo(pid = proc.pid, name = name, exe = exe, cmdline = cmdline, username = username, cpu_percent = round(float(cpu), 1), memory_mb = round(memory_mb, 1), protected = verdict['protected'], protect_reason = verdict['protect_reason'], family = verdict['family'], restricted = verdict['restricted'], has_window = verdict['has_window'], tags = verdict['tags'], risk = verdict['risk'], verdict = verdict['verdict'], advice = verdict['advice'], category = verdict['category'], priority_class = pc, priority_label = priorities.label_for(pc), create_time = ct)
 
 
 def collect(self_pid):
@@ -112,8 +117,14 @@ def _collect_from_snapshot(snap, self_pid, window_pids):
         name = row['name'] or f'''pid-{pid}'''
         exe = row['exe'] or ''
         has_window = pid in window_pids
+        pc, _pc_err = priorities.read_priority(pid)
+        ct = 0.0
+        try:
+            ct = psutil.Process(pid).create_time()
+        except Exception:
+            ct = 0.0
         verdict = risk.evaluate(name, exe, pid, self_pid, cpu, has_window)
-        result.append(ProcessInfo(pid = pid, name = name, exe = exe, cmdline = [], username = '', cpu_percent = round(float(cpu), 1), memory_mb = round(row['memory_bytes'] / 1024.0 / 1024.0, 1), protected = verdict['protected'], protect_reason = verdict['protect_reason'], family = verdict['family'], restricted = verdict['restricted'], has_window = verdict['has_window'], tags = verdict['tags'], risk = verdict['risk'], verdict = verdict['verdict'], advice = verdict['advice'], category = verdict['category']))
+        result.append(ProcessInfo(pid = pid, name = name, exe = exe, cmdline = [], username = '', cpu_percent = round(float(cpu), 1), memory_mb = round(row['memory_bytes'] / 1024.0 / 1024.0, 1), protected = verdict['protected'], protect_reason = verdict['protect_reason'], family = verdict['family'], restricted = verdict['restricted'], has_window = verdict['has_window'], tags = verdict['tags'], risk = verdict['risk'], verdict = verdict['verdict'], advice = verdict['advice'], category = verdict['category'], priority_class = pc, priority_label = priorities.label_for(pc), create_time = ct))
     _last_sample = new_sample
     return result
 

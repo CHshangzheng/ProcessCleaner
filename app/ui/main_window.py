@@ -13,13 +13,15 @@
 '''
 import os
 import ctypes
+import psutil
 from PySide6.QtCore import Qt, QObject, QThread, Signal, QTimer
 from PySide6.QtGui import QColor, QPalette
 from PySide6.QtWidgets import QCheckBox, QComboBox, QFileDialog, QFrame, QGridLayout, QHBoxLayout, QHeaderView, QLabel, QLineEdit, QMainWindow, QMessageBox, QPushButton, QScrollArea, QTabWidget, QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget
-from .. import collector, droptarget, drivers, junk_cleaner, memory_cleaner, patrol, risk, services, terminator, uninstaller
+from .. import collector, droptarget, drivers, junk_cleaner, memory_cleaner, patrol, priorities, risk, services, terminator, uninstaller
 from .drop_cards import DropCard
 (COL_CHECK, COL_PID, COL_NAME, COL_CATEGORY) = (0, 1, 2, 3)
 (COL_CPU, COL_MEM, COL_VERDICT, COL_ADVICE, COL_PATH, COL_TAGS) = (4, 5, 6, 7, 8, 9)
+COL_PRIORITY = 10
 HEADERS = [
     '',
     '进程编号',
@@ -30,7 +32,8 @@ HEADERS = [
     '结论',
     '说明',
     '路径',
-    '标签']
+    '标签',
+    '优先级']
 VIEW_HANDLABLE = '只看可以处理的'
 VIEW_ALL = '全部进程（含系统/在用）'
 FILTER_ALL = '全部'
@@ -448,11 +451,17 @@ class MainWindow(QMainWindow):
         self.btn_clean = QPushButton('极限清理（整理内存）')
         self.btn_clean.setObjectName('primary')
         self.btn_clean.clicked.connect(self.on_clean_memory)
+        self.btn_lower_pri = QPushButton('降低优先级')
+        self.btn_lower_pri.clicked.connect(self.on_lower_pri)
+        self.btn_raise_pri = QPushButton('提高优先级')
+        self.btn_raise_pri.clicked.connect(self.on_raise_pri)
         bar.addWidget(self.btn_refresh)
         bar.addWidget(self.search, 1)
         bar.addWidget(self.view)
         bar.addWidget(self.filter)
         bar.addWidget(self.btn_kill)
+        bar.addWidget(self.btn_lower_pri)
+        bar.addWidget(self.btn_raise_pri)
         bar.addWidget(self.btn_clean)
         root.addLayout(bar)
         cont_row = QHBoxLayout()
@@ -477,7 +486,7 @@ class MainWindow(QMainWindow):
         header = self.table.horizontalHeader()
         header.setSectionResizeMode(COL_PATH, QHeaderView.Stretch)
         header.setSectionResizeMode(COL_ADVICE, QHeaderView.ResizeToContents)
-        for col in (COL_PID, COL_CPU, COL_MEM, COL_VERDICT, COL_CATEGORY, COL_TAGS):
+        for col in (COL_PID, COL_CPU, COL_MEM, COL_VERDICT, COL_CATEGORY, COL_TAGS, COL_PRIORITY):
             header.setSectionResizeMode(col, QHeaderView.ResizeToContents)
         root.addWidget(self.table, 1)
         self.mem_result = QLabel('')
@@ -1031,6 +1040,7 @@ class MainWindow(QMainWindow):
             self._set_item(row, COL_ADVICE, info.advice)
             self._set_item(row, COL_PATH, info.exe)
             self._set_item(row, COL_TAGS, '、'.join(info.tags))
+            self._set_item(row, COL_PRIORITY, info.priority_label)
             if locked:
                 for col in range(len(HEADERS)):
                     it = self.table.item(row, col)
@@ -1081,6 +1091,75 @@ class MainWindow(QMainWindow):
         self.status.setText(f'''已结束 {ended}，已自行退出 {gone}，权限不足 {denied}，失败 {failed}，跳过受保护 {protected}''')
 
     
+    def _can_change_priority(self, info):
+        '''该进程是否允许手动调整优先级。'''
+        if info.protected or info.pid == os.getpid() or info.restricted:
+            return False
+        if not info.exe:
+            return False
+        if info.priority_class == priorities.REALTIME_PRIORITY_CLASS:
+            return False
+        if info.priority_class is None:
+            return False
+        return True
+
+
+    def _safe_set_priority(self, info, target_class):
+        '''前置校验 -> PID 复用核对 -> 写入 -> 读回校验。返回结果 dict。'''
+        if not self._can_change_priority(info):
+            return {'pid': info.pid, 'name': info.name, 'status': 'protected', 'error': None}
+        if target_class == info.priority_class:
+            return {'pid': info.pid, 'name': info.name, 'status': 'unchanged', 'error': None}
+        if info.create_time:
+            try:
+                if abs(psutil.Process(info.pid).create_time() - info.create_time) > 1.0:
+                    return {'pid': info.pid, 'name': info.name, 'status': 'pid_reused', 'error': None}
+            except Exception:
+                return {'pid': info.pid, 'name': info.name, 'status': 'gone', 'error': None}
+        ok, err = priorities.write_priority(info.pid, target_class)
+        if not ok:
+            return {'pid': info.pid, 'name': info.name, 'status': err or 'failed', 'error': err}
+        actual, _ = priorities.read_priority(info.pid)
+        if actual != target_class:
+            return {'pid': info.pid, 'name': info.name, 'status': 'verify_failed', 'error': None}
+        return {'pid': info.pid, 'name': info.name, 'status': 'ok', 'error': None}
+
+
+    def _change_priority(self, direction):
+        chosen = [i for i in self._selected() if self._can_change_priority(i)]
+        if not chosen:
+            self.status.setText('没有可调整优先级的勾选进程。系统程序、正在使用、信息受限和实时优先级进程不可调整。')
+            return None
+        verb = '降低' if direction < 0 else '提高'
+        targets = [(info, priorities.adjust_one_step(info.priority_class, direction)) for info in chosen]
+        names = '、'.join(( f'''{p.name}({p.pid})''' for p, _t in targets[:8] ))
+        more = '' if len(targets) <= 8 else f''' 等 {len(targets)} 个'''
+        confirm = QMessageBox.question(self, f'''确认{verb}优先级''', f'''即将{verb} {len(targets)} 个进程的优先级：\n{names}{more}\n\n此操作仅本次运行有效，不会自动恢复；系统进程、安全软件、正在使用和实时优先级进程不会被调整。''', QMessageBox.Yes | QMessageBox.No, QMessageBox.No)
+        if confirm != QMessageBox.Yes:
+            return None
+        results = [self._safe_set_priority(info, target) for info, target in targets]
+        self._report_priority(results)
+        self.refresh()
+
+
+    def on_lower_pri(self):
+        self._change_priority(-1)
+
+
+    def on_raise_pri(self):
+        self._change_priority(1)
+
+
+    def _report_priority(self, results):
+        ok = sum(( r['status'] == 'ok' for r in results ))
+        unchanged = sum(( r['status'] == 'unchanged' for r in results ))
+        denied = sum(( r['status'] == 'denied' for r in results ))
+        gone = sum(( r['status'] in ('gone', 'pid_reused') for r in results ))
+        protected = sum(( r['status'] == 'protected' for r in results ))
+        failed = len(results) - ok - unchanged - denied - gone - protected
+        self.status.setText(f'''优先级已调整 {ok}，未变动 {unchanged}，权限不足 {denied}，已退出/复用 {gone}，跳过受保护 {protected}，失败 {failed}''')
+
+
     def on_clean_memory(self):
         if self._clean_thread and self._clean_thread.isRunning():
             return None
