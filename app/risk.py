@@ -29,17 +29,37 @@ def stem_of(name):
 
 
 def _match_families(name, families):
-    '''在给定家族表里按前缀/子串命中，返回家族名，否则 None。'''
+    '''在给定家族表里命中，返回家族名，否则 None。
+
+    匹配优先级：精确 stem（去扩展名完全相等）> 前缀 > 高置信子串。
+    前缀/stem 基于映像名 basename，避免整条路径干扰。
+    '''
     low = (name or '').lower()
     if not low:
         return None
+    stem = stem_of(name)
     for fam in families:
+        exact = {s.lower() for s in fam.get('exact_stems', [])}
+        if stem and stem in exact:
+            return fam['name']
         for pre in fam.get('prefixes', []):
-            if low.startswith(pre.lower()):
+            if stem.startswith(pre.lower()):
                 return fam['name']
         for sub in fam.get('contains', []):
             if sub.lower() in low:
                 return fam['name']
+    return None
+
+
+def _match_families_any(name, path, families):
+    '''先按映像名匹配；name 未命中时，按 path 的 basename 再匹配一次。'''
+    hit = _match_families(name, families)
+    if hit:
+        return hit
+    if path:
+        base = os.path.splitext(os.path.basename(str(path)))[0]
+        if base and base.lower() != (name or '').lower():
+            return _match_families(base, families)
     return None
 
 
@@ -138,9 +158,9 @@ def evaluate(name, path, pid, self_pid, cpu_percent = 0.0, has_window = False):
         has_window, verdict, advice
     '''
     (protected, reason) = is_protected(name, path, pid, self_pid)
-    family = family_tag(name)
-    miner = miner_tag(name)
-    malware = malware_tag(name)
+    family = _match_families_any(name, path, config.JUNK_FAMILIES)
+    miner = _match_families_any(name, path, config.MINER_FAMILIES)
+    malware = _match_families_any(name, path, config.MALWARE_FAMILIES)
     tags = []
     if family:
         tags.append(family)
@@ -167,11 +187,6 @@ def evaluate(name, path, pid, self_pid, cpu_percent = 0.0, has_window = False):
         advice = '取不到程序路径，为安全起见不允许结束。'
         risk = '信息受限'
         category = config.CATEGORY_UNKNOWN
-    elif has_window:
-        verdict = VERDICT_KEEP
-        advice = '这个程序正开着窗口在用，先别关，以免影响手头操作。'
-        risk = '正在使用'
-        category = categorize(name, family, has_window, protected, reason)
     elif malware:
         verdict = VERDICT_CHECK
         advice = f'''命中{malware}特征，可能是盗号/远控/按键记录程序；先核对来源，必要时用杀毒软件全盘扫描，确认后再处置。'''
@@ -182,6 +197,11 @@ def evaluate(name, path, pid, self_pid, cpu_percent = 0.0, has_window = False):
         advice = f'''命中{miner}特征，疑似后台挖矿程序；确认不是你自己运行的矿机后可关闭。'''
         risk = '可疑·后台挖矿'
         category = config.CATEGORY_MINER
+    elif has_window:
+        verdict = VERDICT_KEEP
+        advice = '这个程序正开着窗口在用，先别关，以免影响手头操作。'
+        risk = '正在使用'
+        category = categorize(name, family, has_window, protected, reason)
     elif family:
         verdict = VERDICT_CLOSE
         advice = f'''疑似{family}后台/广告捆绑程序，可考虑关闭。'''

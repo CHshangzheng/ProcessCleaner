@@ -129,36 +129,46 @@ JUNK_FAMILIES = [
             '捆绑器',
             '推广下载'] }]
 
-# 后台挖矿程序：按已知挖矿程序映像名/协议特征保守命中，完整名优先，避免误报。
+# 后台挖矿程序：高置信完整名/前缀优先，子串仅保留协议/算法特征，避免误报合法矿工与硬件工具。
 MINER_FAMILIES = [
     {
         'name': '后台挖矿程序',
+        # 精确 stem（去扩展名后完全相等才命中）
+        'exact_stems': [
+            'xmrig', 'minerd', 'cpuminer', 'cpuminer-opt', 'ethminer',
+            'nheqminer', 'nbminer', 'lolminer', 'gminer', 'bfgminer',
+            'cgminer', 'srbminer', 'teamredminer', 'phoenixminer',
+            'nicehashminer', 'sgminer', 'ccminer', 'cudaminer',
+            'zecminer64', 't-rex', 'xmr-stak', 'xmrig-notls',
+            'xmrig-cuda', 'xmrig-amd', 'coinminer', 'silentcryptominer',
+            'kworkerx', 'nanominer', 'castxmr', 'wolfminer', 'monerod', 'minerxmr'],
         'prefixes': [
-            'xmrig', 'cpuminer', 'minerd', 'nanominer', 'phoenixminer',
-            'teamredminer', 'lolminer', 'ethminer', 'gminer', 'bfgminer',
-            'cgminer', 'srbminer', 'nbminer', 'nheqminer', 'castxmr',
-            'wolfminer', 'xmr-stak', 'monerod', 'cryptominer', 'minerxmr'],
+            'xmrig-', 'cpuminer-', 'ethminer-', 'nbminer',
+            'lolminer', 'phoenixminer', 'teamredminer'],
+        # 仅保留高置信协议/算法子串；去掉过宽的 miner、cryptominer、monero、xmr-
         'contains': [
-            'cryptonight', 'randomx', 'stratum+tcp', 'monero', 'xmr-',
-            'xmrig', 'phoenixminer', 'teamredminer', 'lolminer', 'ethminer',
-            'bfgminer', 'cgminer', 'nbminer', 'srbminer'] }]
+            'cryptonight', 'randomx', 'stratum+tcp'] }]
 
 # 木马/盗号/远控/按键记录嫌疑：只打“嫌疑”标签，是否处置由用户确认。
+# 已剔除会命中合法远程管理工具（AnyDesk/TeamViewer/RustDesk 等）与开发/破解工具的过宽词。
 MALWARE_FAMILIES = [
     {
         'name': '木马/盗号嫌疑',
+        'exact_stems': [
+            'njrat', 'bladabindi', 'darkcomet', 'quasar', 'remcos',
+            'dcrat', 'asyncrat', 'nanocore', 'adwind', 'jrat',
+            'orcus', 'xtremerat', 'gh0st', 'poisonivy',
+            'lumma', 'lummac2', 'redline', 'raccoon', 'vidar',
+            'stealc', 'agenttesla', 'formbook', 'lokibot',
+            'hawkeye', 'azorult', 'keylogger', 'kidlogger',
+            'snakekeylogger', 'trojan', 'backdoor', 'spyware', 'sniffer'],
         'prefixes': [
-            'keylogger', 'keylog', 'stealer', 'infostealer', 'trojan',
-            'backdoor', 'ransomware', 'grabber', 'remoteaccess',
-            'remoteadmin', 'inject', 'payload', 'spyware', 'sniffer',
-            'credentialstealer', 'hookdll', 'exploit', 'keygen', 'crack',
-            'hacktool', 'passwordstealer', 'redline', 'njrat', 'gh0st',
-            'darkcomet', 'poisonivy', 'ratclient'],
+            'redline', 'lumma', 'raccoon', 'vidar', 'stealc',
+            'asyncrat', 'remcos'],
+        # 只保留高置信子串；移除 crack/keygen/hacktool/inject/payload/hookdll/remoteaccess/remoteadmin/ratclient/裸 stealer
         'contains': [
-            'keylogger', 'keylog', 'stealer', 'trojan', 'backdoor',
-            'ransomware', 'infostealer', 'credentialstealer', 'token grab',
-            'clipboard hijack', 'passwordstealer', 'redline', 'njrat',
-            'darkcomet', 'poisonivy'] }]
+            'infostealer', 'credentialstealer', 'passwordstealer',
+            'ransomware', 'keylog', 'token grab', 'clipboard hijack'] }]
 SECURITY_PATH_KEYWORDS = ('/huorong/', '/360/', '/qihoo/', '/kingsoft/', '/kxe/', '/avast/', '/avg/', '/kaspersky/', '/mcafee/')
 IME_NAME_SUBSTR = ('sgtool', 'ime', 'ctfmon', 'sogou', 'baiduime')
 IME_PATH_KEYWORDS = ('/sogouinput/', '/ime/', '/method/')
