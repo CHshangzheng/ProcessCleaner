@@ -12,12 +12,13 @@
     - 不提供“一键全部结束”。
 '''
 import os
+import time
 import ctypes
 import psutil
 from PySide6.QtCore import Qt, QObject, QThread, Signal, QTimer
 from PySide6.QtGui import QColor, QPalette
 from PySide6.QtWidgets import QCheckBox, QComboBox, QFileDialog, QFrame, QGridLayout, QHBoxLayout, QHeaderView, QLabel, QLineEdit, QMainWindow, QMessageBox, QPushButton, QScrollArea, QTabWidget, QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget
-from .. import collector, droptarget, drivers, junk_cleaner, memory_cleaner, patrol, priorities, risk, services, terminator, uninstaller
+from .. import collector, droptarget, drivers, junk_cleaner, memory_cleaner, patrol, probalance, priorities, risk, services, terminator, uninstaller
 from .drop_cards import DropCard
 (COL_CHECK, COL_PID, COL_NAME, COL_CATEGORY) = (0, 1, 2, 3)
 (COL_CPU, COL_MEM, COL_VERDICT, COL_ADVICE, COL_PATH, COL_TAGS) = (4, 5, 6, 7, 8, 9)
@@ -392,6 +393,9 @@ class MainWindow(QMainWindow):
         self._patrol_worker = None
         self._patrol_timer = None
         self._patrol_findings = []
+        self._pb_engine = probalance.ProBalanceEngine(os.getpid())
+        self._pb_timer = None
+        terminator.set_pre_terminate_hook(self._pb_engine.forget)
         self._setup_ui()
         self.refresh()
 
@@ -476,6 +480,13 @@ class MainWindow(QMainWindow):
         cont_row.addWidget(self.chk_fast)
         cont_row.addStretch(1)
         root.addLayout(cont_row)
+        pb_row = QHBoxLayout()
+        self.chk_probalance = QCheckBox('动态优化（实验性）：自动降低持续高占用后台进程的优先级；仅本次运行有效，关闭或退出会恢复，被强杀则不恢复。')
+        self.chk_probalance.setStyleSheet('color:#1f2a37;')
+        self.chk_probalance.toggled.connect(self.on_toggle_probalance)
+        pb_row.addWidget(self.chk_probalance)
+        pb_row.addStretch(1)
+        root.addLayout(pb_row)
         self.table = QTableWidget(0, len(HEADERS))
         self.table.setHorizontalHeaderLabels(HEADERS)
         self.table.verticalHeader().setVisible(False)
@@ -1200,6 +1211,34 @@ class MainWindow(QMainWindow):
         self._start_clean()
 
     
+    def on_toggle_probalance(self, checked):
+        if checked:
+            self._pb_engine.set_enabled(True)
+            self._pb_last_collect = 0.0
+            self._pb_timer = QTimer(self)
+            self._pb_timer.setInterval(1000)
+            self._pb_timer.timeout.connect(self._on_pb_tick)
+            self._pb_timer.start()
+            self.status.setText('动态优化已开启：自动降低持续高占用的后台进程优先级。')
+            return None
+        if self._pb_timer:
+            self._pb_timer.stop()
+            self._pb_timer = None
+        self._pb_engine.set_enabled(False)  # shutdown 全量还原
+        self._summarize()
+
+    
+    def _on_pb_tick(self):
+        if not self._pb_engine.enabled:
+            return None
+        now = time.monotonic()
+        if now - getattr(self, '_pb_last_collect', 0.0) >= 5.0:
+            self.infos = collector.collect(os.getpid())
+            self._pb_last_collect = now
+        self._pb_engine.tick(self.infos)
+        self.status.setText(self._pb_engine.status_text())
+
+    
     def _on_clean_progress(self, i, label, _step):
         self.status.setText(f'''正在整理内存（{i}/{len(memory_cleaner.STEPS)}）：{label}''')
 
@@ -1767,6 +1806,13 @@ class MainWindow(QMainWindow):
                 if patrol_was_on:
                     self.on_toggle_patrol_continuous(True)
                 return None
+        if self._pb_timer:
+            self._pb_timer.stop()
+            self._pb_timer = None
+        try:
+            self._pb_engine.shutdown()
+        except Exception:
+            pass
         if self._continuous_timer:
             self._continuous_timer.stop()
         if self._clean_thread and self._clean_thread.isRunning():

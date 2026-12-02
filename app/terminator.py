@@ -18,6 +18,16 @@ import sys
 from ctypes import wintypes, c_void_p, c_ulong, byref, POINTER
 import psutil
 from . import config
+
+# 结束进程前的可选回调：用于让 ProBalance 移出跟踪表（只移除、不还原）。
+# 模块级注册以避免 terminator 直接 import probalance 造成耦合。
+_pre_terminate_hook = None
+
+
+def set_pre_terminate_hook(fn):
+    global _pre_terminate_hook
+    _pre_terminate_hook = fn
+
 _SE_BACKUP_PRIVILEGE = 17
 _SE_RESTORE_PRIVILEGE = 18
 
@@ -109,6 +119,11 @@ def terminate_one(info, self_pid):
             'error': None }
         _log(f'''跳过受保护进程 {info.name}({info.pid})：{result['reason']}''')
         return result
+    if _pre_terminate_hook:
+        try:
+            _pre_terminate_hook(info.pid)
+        except Exception:
+            pass
     snapshot = {
         'time': _ts(),
         'pid': info.pid,
