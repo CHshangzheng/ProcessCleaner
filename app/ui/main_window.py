@@ -14,12 +14,15 @@
 import os
 import time
 import ctypes
+import queue
+import threading
 import psutil
-from PySide6.QtCore import Qt, QObject, QThread, Signal, QTimer
+from PySide6.QtCore import Qt, QObject, QThread, QTimer, Signal
 from PySide6.QtGui import QColor, QPalette
 from PySide6.QtWidgets import QCheckBox, QComboBox, QFileDialog, QFrame, QGridLayout, QHBoxLayout, QHeaderView, QLabel, QLineEdit, QMainWindow, QMessageBox, QPushButton, QScrollArea, QTabWidget, QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget
 from .. import collector, droptarget, drivers, junk_cleaner, memory_cleaner, patrol, probalance, priorities, risk, services, terminator, uninstaller
-from .drop_cards import DropCard
+from .drop_cards import DropCard, dir_size, human_size
+from .blackhole import BlackHoleDrop
 (COL_CHECK, COL_PID, COL_NAME, COL_CATEGORY) = (0, 1, 2, 3)
 (COL_CPU, COL_MEM, COL_VERDICT, COL_ADVICE, COL_PATH, COL_TAGS) = (4, 5, 6, 7, 8, 9)
 COL_PRIORITY = 10
@@ -58,6 +61,30 @@ _STATE_TEXT = {
     'denied': '权限不足',
     'failed': '失败' }
 APP_STYLE = '\nQMainWindow, QWidget{background:#f3f5f9;}\nQTableWidget{background:#ffffff; border:1px solid #e3e8ef; border-radius:10px;\n    gridline-color:#eef1f6; alternate-background-color:#fafbfd;}\nQTableWidget::item{padding:4px 6px;}\nQHeaderView::section{background:#eef2f7; color:#3d4a5c; padding:6px;\n    border:none; border-bottom:1px solid #e3e8ef; font-weight:600;}\nQLineEdit, QComboBox{background:#ffffff; border:1px solid #d6dde6; border-radius:8px;\n    padding:6px 10px; color:#1f2a37;}\nQLineEdit:focus, QComboBox:focus{border:1px solid #4f7cff;}\nQPushButton{background:#ffffff; color:#1f2a37; border:1px solid #d6dde6;\n    border-radius:8px; padding:7px 14px;}\nQPushButton:hover{background:#eef2f7;}\nQPushButton:disabled{color:#a0a8b5; background:#eceff3;}\nQPushButton#primary{background:#2f6bff; color:#ffffff; border:none; font-weight:600;}\nQPushButton#primary:hover{background:#2a5fe0;}\nQPushButton#danger{background:#e5484d; color:#ffffff; border:none; font-weight:600;}\nQPushButton#danger:hover{background:#d13438;}\nQScrollArea{border:none;}\n'
+
+# 文件删除页：深空黑洞主题。整体压暗、低饱和，久看不刺眼。
+FILE_PAGE_QSS = (
+    'QWidget#FilePage{background:#05070b;}'
+    'QWidget#FilePage QLabel{background:transparent; color:#8b9cb1;}'
+    'QLabel#FileTitle{color:#e7eef9; font-size:19px; font-weight:700;}'
+    'QLabel#FileSub{color:#63748a; font-size:11px;}'
+    'QLabel#FileStats{color:#7f93ab; font-size:12px;}'
+    'QLabel#FileSummary{color:#7d8fa5; font-size:12px;}'
+    'QWidget#FilePage QPushButton#GhostBtn{'
+    ' background:#0e1520; color:#b9c9dc; border:1px solid #1d2a3a;'
+    ' border-radius:8px; padding:6px 14px; font-size:12px;}'
+    'QWidget#FilePage QPushButton#GhostBtn:hover{'
+    ' background:#16202e; border-color:#2b4056; color:#e2ecf9;}'
+    'QWidget#FilePage QPushButton#GhostBtn:pressed{background:#0b1119;}'
+    'QWidget#FilePage QPushButton#DangerBtn{'
+    ' background:#7d2231; color:#ffd9e0; border:1px solid #a63346;'
+    ' border-radius:8px; padding:7px 18px; font-weight:600; font-size:12px;}'
+    'QWidget#FilePage QPushButton#DangerBtn:hover{'
+    ' background:#942a3b; border-color:#c04256; color:#fff0f3;}'
+    'QWidget#FilePage QPushButton#DangerBtn:disabled{'
+    ' background:#1a1216; color:#6b4a52; border-color:#2c1c22;}'
+    'QWidget#FilePage QScrollArea{background:transparent; border:none;}'
+)
 
 class _CleanWorker(QObject):
     '''在后台线程执行内存清理，避免阻塞界面主线程。'''
@@ -144,7 +171,7 @@ class _JunkCleanWorker(QObject):
 
 class _DropExecWorker(QObject):
     '''后台逐项执行「结束进程并删除」，避免界面未响应。'''
-    progress = Signal(int, int, str)
+    progress = Signal(int, int, str, str)
     done = Signal(list)
     
     def __init__(self, paths, self_pid):
@@ -158,7 +185,7 @@ class _DropExecWorker(QObject):
         total = len(self.paths)
         for i, p in enumerate(self.paths, 1):
             name = os.path.basename(str(p).rstrip('\\/')) or str(p)
-            self.progress.emit(i, total, name)
+            self.progress.emit(i, total, name, p)
             
             try:
                 results.extend(droptarget.close_and_drop([
@@ -343,37 +370,41 @@ def _read_hdrop(hdrop):
     return paths
 
 
-class _DropFrame(QFrame):
-    '''接受文件/快捷方式拖入的虚线框。'''
-    pathsDropped = Signal(list)
-    
+class _SizeWorker(object):
+    '''后台体积估算：一个常驻守护线程 + 两个队列，全程不碰 Qt 对象。
+
+    体积遍历在大目录上要数秒（实测 System32 约 4.4 秒），必须离开主线程；
+    用纯 Python 线程而不是 QRunnable，可避开 Qt 对象在退出阶段的析构顺序问题。
+    '''
+
     def __init__(self):
-        super().__init__()
-        self.setAcceptDrops(True)
-        self.setStyleSheet('QFrame{border:2px dashed #c4cdda; border-radius:12px; background:#f8fafc;}')
+        self._jobs = queue.Queue()
+        self._done = queue.Queue()
+        self._thread = threading.Thread(target=self._loop, name='size-worker', daemon=True)
+        self._thread.start()
 
-    
-    def dragEnterEvent(self, event):
-        if event.mimeData().hasUrls():
-            self.setStyleSheet('QFrame{border:2px dashed #2f6bff; border-radius:12px; background:#eef3ff;}')
-            event.acceptProposedAction()
-            return None
-        event.ignore()
+    def submit(self, path):
+        self._jobs.put(path)
 
-    
-    def dragLeaveEvent(self, event):
-        self.setStyleSheet('QFrame{border:2px dashed #c4cdda; border-radius:12px; background:#f8fafc;}')
+    def poll(self):
+        '''主线程定时取回已完成的结果，返回 [(path, size), ...]。'''
+        out = []
+        while True:
+            try:
+                out.append(self._done.get_nowait())
+            except queue.Empty:
+                return out
 
-    
-    def dropEvent(self, event):
-        self.setStyleSheet('QFrame{border:2px dashed #c4cdda; border-radius:12px; background:#f8fafc;}')
-        paths = [ u.toLocalFile() for u in event.mimeData().urls() if u.isLocalFile() ]
-        if paths:
-            self.pathsDropped.emit(paths)
-            event.acceptProposedAction()
-            return None
-        event.ignore()
-
+    def _loop(self):
+        while True:
+            path = self._jobs.get()
+            if path is None:
+                return None
+            try:
+                size = dir_size(path)
+            except Exception:
+                size = 0
+            self._done.put((path, size))
 
 
 class MainWindow(QMainWindow):
@@ -395,6 +426,11 @@ class MainWindow(QMainWindow):
         self._patrol_findings = []
         self._pb_engine = probalance.ProBalanceEngine(os.getpid())
         self._pb_timer = None
+        self._size_worker = _SizeWorker()
+        self._size_timer = QTimer(self)
+        self._size_timer.setInterval(150)
+        self._size_timer.timeout.connect(self._pump_sizes)
+        self._size_timer.start()
         terminator.set_pre_terminate_hook(self._pb_engine.forget)
         self._setup_ui()
         self.refresh()
@@ -582,62 +618,87 @@ class MainWindow(QMainWindow):
 
     
     def _build_file_page(self):
-        '''拖拽清理页：把文件 / 文件夹 / 快捷方式拖进来，先关后台再删。'''
+        '''文件删除页：深空黑洞主题，把文件拖进黑洞，先关后台再删。'''
         page = QWidget()
+        page.setObjectName('FilePage')
+        page.setStyleSheet(FILE_PAGE_QSS)
         lay = QVBoxLayout(page)
-        lay.setContentsMargins(2, 6, 2, 2)
+        lay.setContentsMargins(18, 14, 18, 14)
         lay.setSpacing(10)
-        tip = QLabel('把要删的东西直接用鼠标拖进下面的虚线框（文件、整个文件夹、快捷方式都行），不用打字。点「结束进程并删除」后，工具会先停掉它的后台服务、结束占用它的进程、清掉自启项和计划任务，最后才删。')
-        tip.setWordWrap(True)
-        tip.setStyleSheet('background-color:#fff7e6; color:#8a5a00; padding:9px 12px; border-radius:8px;')
-        lay.addWidget(tip)
-        drop_frame = _DropFrame()
-        drop_layout = QVBoxLayout(drop_frame)
-        drop_layout.setContentsMargins(12, 10, 12, 12)
-        drop_layout.setSpacing(8)
-        drop_head = QHBoxLayout()
-        drop_title = QLabel('拖到这里')
-        drop_title.setStyleSheet('font-weight:700; color:#1f2a37; font-size:14px;')
-        drop_hint = QLabel('支持文件、文件夹、快捷方式；可一次拖多个')
-        drop_hint.setStyleSheet('color:#6b7686; font-size:12px;')
-        drop_head.addWidget(drop_title)
-        drop_head.addSpacing(8)
-        drop_head.addWidget(drop_hint, 1)
+
+        head = QHBoxLayout()
+        title_box = QVBoxLayout()
+        title_box.setSpacing(2)
+        title = QLabel('文件删除 · 黑洞粉碎')
+        title.setObjectName('FileTitle')
+        sub = QLabel('拖入 → 停服务 → 结束占用进程 → 清自启/计划任务 → 粉碎')
+        sub.setObjectName('FileSub')
+        title_box.addWidget(title)
+        title_box.addWidget(sub)
+        head.addLayout(title_box)
+        head.addStretch(1)
+        self.file_stats = QLabel('待处理 0 项')
+        self.file_stats.setObjectName('FileStats')
+        head.addWidget(self.file_stats)
+        head.addSpacing(12)
         self.btn_drop_pick_file = QPushButton('选择文件…')
+        self.btn_drop_pick_file.setObjectName('GhostBtn')
+        self.btn_drop_pick_file.setCursor(Qt.PointingHandCursor)
         self.btn_drop_pick_file.clicked.connect(self._pick_drop_files)
         self.btn_drop_pick_dir = QPushButton('选择文件夹…')
+        self.btn_drop_pick_dir.setObjectName('GhostBtn')
+        self.btn_drop_pick_dir.setCursor(Qt.PointingHandCursor)
         self.btn_drop_pick_dir.clicked.connect(self._pick_drop_dir)
-        drop_head.addWidget(self.btn_drop_pick_file)
-        drop_head.addWidget(self.btn_drop_pick_dir)
-        drop_layout.addLayout(drop_head)
+        head.addWidget(self.btn_drop_pick_file)
+        head.addWidget(self.btn_drop_pick_dir)
+        lay.addLayout(head)
+
+        # 黑洞拖放区
+        self.blackhole = BlackHoleDrop()
+        self.blackhole.pathsDropped.connect(self._on_paths_dropped)
+        lay.addWidget(self.blackhole, 3)
+
+        # 卡片区（透明滚动，浮在深空上）
         self.drop_scroll = QScrollArea()
         self.drop_scroll.setWidgetResizable(True)
-        self.drop_scroll.setMinimumHeight(140)
+        self.drop_scroll.setMinimumHeight(120)
+        self.drop_scroll.setFrameShape(QFrame.NoFrame)
+        self.drop_scroll.setStyleSheet(
+            'QScrollArea{background:transparent; border:none;}'
+            'QScrollBar:vertical{background:transparent; width:8px; margin:0;}'
+            'QScrollBar::handle:vertical{background:#233245; border-radius:4px; min-height:24px;}'
+            'QScrollBar::handle:vertical:hover{background:#31465f;}'
+            'QScrollBar::add-line, QScrollBar::sub-line{height:0;}')
+        self.drop_scroll.viewport().setStyleSheet('background:transparent;')
         self.drop_container = QWidget()
+        self.drop_container.setObjectName('DropContainer')
+        self.drop_container.setStyleSheet('QWidget#DropContainer{background:transparent;}')
         self.drop_grid = QGridLayout(self.drop_container)
-        self.drop_grid.setContentsMargins(2, 2, 2, 2)
+        self.drop_grid.setContentsMargins(2, 2, 8, 2)
         self.drop_grid.setSpacing(8)
-        self.drop_empty = QLabel('还没有拖入文件')
-        self.drop_empty.setStyleSheet('color:#98a2b3; padding:12px;')
+        self.drop_empty = QLabel('黑洞还是空的。拖入文件，或点右上角选择。')
+        self.drop_empty.setStyleSheet('color:#5f7086; padding:10px; background:transparent;')
         self.drop_empty.setAlignment(Qt.AlignCenter)
         self.drop_grid.addWidget(self.drop_empty, 0, 0)
         self.drop_scroll.setWidget(self.drop_container)
-        drop_layout.addWidget(self.drop_scroll)
-        drop_row = QHBoxLayout()
-        self.btn_drop_action = QPushButton('结束进程并删除')
-        self.btn_drop_action.setObjectName('primary')
+        lay.addWidget(self.drop_scroll, 2)
+
+        foot = QHBoxLayout()
+        self.btn_drop_action = QPushButton('结束进程并粉碎')
+        self.btn_drop_action.setObjectName('DangerBtn')
+        self.btn_drop_action.setCursor(Qt.PointingHandCursor)
         self.btn_drop_action.clicked.connect(self.on_drop_action)
         self.btn_drop_clear = QPushButton('清空列表')
+        self.btn_drop_clear.setObjectName('GhostBtn')
+        self.btn_drop_clear.setCursor(Qt.PointingHandCursor)
         self.btn_drop_clear.clicked.connect(self._clear_cards)
         self.drop_summary = QLabel('')
+        self.drop_summary.setObjectName('FileSummary')
         self.drop_summary.setWordWrap(True)
-        self.drop_summary.setStyleSheet('color:#1f3a5f;')
-        drop_row.addWidget(self.btn_drop_action)
-        drop_row.addWidget(self.btn_drop_clear)
-        drop_row.addWidget(self.drop_summary, 1)
-        drop_layout.addLayout(drop_row)
-        drop_frame.pathsDropped.connect(self._on_paths_dropped)
-        lay.addWidget(drop_frame, 1)
+        foot.addWidget(self.btn_drop_action)
+        foot.addWidget(self.btn_drop_clear)
+        foot.addWidget(self.drop_summary, 1)
+        lay.addLayout(foot)
         return page
 
     
@@ -1309,28 +1370,60 @@ class MainWindow(QMainWindow):
 
     
     def _on_paths_dropped(self, paths):
+        added = []
         for p in paths:
             if p in self._cards:
                 continue
-            card = DropCard(p)
+            card = DropCard(p, dark=True)
             card.removeRequested.connect(self._remove_card)
             self._cards[p] = card
+            added.append((card, p))
         self._relayout_cards()
         self.drop_summary.setText('')
+        self._update_drop_stats()
+        # 体积放到后台线程算：实测大目录同步遍历要 4 秒以上，绝不能压主线程
+        for card, p in added:
+            self._size_worker.submit(p)
 
-    
+    def _pump_sizes(self):
+        '''主线程定时收割后台算好的体积，取到几条更几条。'''
+        for path, size in self._size_worker.poll():
+            self._on_size_ready(path, size)
+
+    def _on_size_ready(self, path, size):
+        card = self._cards.get(path)
+        if card is None:
+            return None
+        card.set_size(size)
+        self._update_drop_stats()
+
+    def _update_drop_stats(self):
+        '''顶栏统计：待处理项数 + 估算总体积。'''
+        count = len(self._cards)
+        total = sum((c.size_bytes or 0) for c in self._cards.values())
+        if count:
+            human = human_size(total)
+            text = f'待处理 {count} 项'
+            if human:
+                text += f' · 约 {human}'
+            self.file_stats.setText(text)
+        else:
+            self.file_stats.setText('待处理 0 项')
+
     def _relayout_cards(self):
+        # 只摘掉布局项，不改父级：setParent(None) 会把卡片变成游离顶层窗口，
+        # 解释器退出时容易在 Qt 析构阶段崩。
         while self.drop_grid.count():
-            item = self.drop_grid.takeAt(0)
-            if item.widget():
-                item.widget().setParent(None)
+            self.drop_grid.takeAt(0)
         if not self._cards:
-            self.drop_empty = QLabel('还没有拖入文件')
-            self.drop_empty.setStyleSheet('color:#98a2b3; padding:12px;')
+            self.drop_empty = QLabel('黑洞还是空的。拖入文件，或点右上角选择。')
+            self.drop_empty.setStyleSheet('color:#5f7086; padding:10px; background:transparent;')
             self.drop_empty.setAlignment(Qt.AlignCenter)
             self.drop_grid.addWidget(self.drop_empty, 0, 0)
             return None
-        cols = 3
+        # 列数按可用宽度自适应，避免右侧大片空黑
+        avail = self.drop_scroll.viewport().width() if self.drop_scroll else 1000
+        cols = max(2, min(4, max(1, int(avail // 340))))
         for idx, card in enumerate(self._cards.values()):
             self.drop_grid.addWidget(card, idx // cols, idx % cols)
 
@@ -1338,28 +1431,35 @@ class MainWindow(QMainWindow):
     def _remove_card(self, path):
         card = self._cards.pop(path, None)
         if card:
-            card.setParent(None)
+            card.hide()
+            card.deleteLater()
         self._relayout_cards()
+        self._update_drop_stats()
 
     
     def _clear_cards(self):
         for card in self._cards.values():
-            card.setParent(None)
+            card.hide()
+            card.deleteLater()
         self._cards.clear()
         self._relayout_cards()
         self.drop_summary.setText('')
+        self._update_drop_stats()
+        self.blackhole.set_state('idle')
 
     
     def on_drop_action(self):
         if getattr(self, '_drop_thread', None) and self._drop_thread.isRunning():
             return None
         if not self._cards:
-            self.drop_summary.setText('还没有拖入文件。把程序快捷方式或文件拖到上方虚线框。')
+            self.drop_summary.setText('黑洞还是空的。把程序快捷方式或文件拖到上方黑洞区域。')
             return None
         self.btn_drop_action.setEnabled(False)
-        self.drop_summary.setText('正在停服务、结束进程并删除…界面不会卡，可以切到别的页签等。')
+        self.drop_summary.setText('正在停服务、结束进程并粉碎…界面不会卡，可以切到别的页签等。')
         for card in self._cards.values():
-            card.set_status('processing')
+            card.set_status('pending')
+        self.blackhole.set_state('processing')
+        self.blackhole.set_progress(0.0)
         paths = list(self._cards.keys())
         self._drop_thread = QThread(self)
         self._drop_worker = _DropExecWorker(paths, os.getpid())
@@ -1371,8 +1471,16 @@ class MainWindow(QMainWindow):
         self._drop_thread.start()
 
     
-    def _on_drop_progress(self, index, total, name):
+    def _on_drop_progress(self, index, total, name, path=None):
         self.drop_summary.setText(f'''正在处理第 {index}/{total} 项：{name}''')
+        # 只有当前这张卡亮“处理中”，其余保持待处理，一眼看出轮到谁
+        for key, card in self._cards.items():
+            if key == path:
+                card.set_status('processing')
+            elif card.status_label.text() == '处理中…':
+                card.set_status('pending')
+        if total:
+            self.blackhole.set_progress(index / float(total))
 
     
     def _on_drop_done(self, results):
@@ -1399,7 +1507,8 @@ class MainWindow(QMainWindow):
             card.set_status(r['status'], '\n'.join(detail_parts))
             if r['status'] in ('deleted', 'missing'):
                 self._cards.pop(r['path'], None)
-                card.setParent(None)
+                card.hide()
+                card.deleteLater()
                 gone += 1
         self._relayout_cards()
         deleted = sum(( r['status'] == 'deleted' for r in results ))
@@ -1413,6 +1522,10 @@ class MainWindow(QMainWindow):
         msg += f'''，删除失败 {failed} 项{extra}。'''
         self.drop_summary.setText(msg)
         self.btn_drop_action.setEnabled(True)
+        self.blackhole.set_progress(1.0)
+        self.blackhole.set_state('done')
+        QTimer.singleShot(2600, lambda: self.blackhole.set_state('idle'))
+        self._update_drop_stats()
         self.refresh()
 
     (PT_LEVEL, PT_KIND, PT_NAME, PT_PID, PT_REASON, PT_PATH) = range(6)
@@ -1824,6 +1937,12 @@ class MainWindow(QMainWindow):
         if getattr(self, '_driver_thread', None) and self._driver_thread.isRunning():
             self._driver_thread.quit()
             self._driver_thread.wait(60000)
+        # 体积估算收尾：停掉主线程收割定时器，后台线程是守护线程会随进程退出。
+        try:
+            if getattr(self, '_size_timer', None):
+                self._size_timer.stop()
+        except Exception:
+            pass
         super().closeEvent(event)
 
 
