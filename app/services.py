@@ -256,7 +256,7 @@ def delete_matching_tasks(target_path, name = None):
             errors.append(f'''{full}: {exc}''')
             continue
 
-        return (deleted, errors)
+    return (deleted, errors)
 
 RUN_KEYS = [
     (winreg.HKEY_CURRENT_USER, 'SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Run'),

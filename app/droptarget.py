@@ -190,27 +190,40 @@ def _open_file_paths(proc):
 
 
 def _match_processes_under(target_dir):
-    '''匹配占用目标目录的进程：exe 路径在目录下，或句柄打开了目录内文件。'''
+    '''匹配占用目标目录的进程：exe 路径在目录下，或句柄打开了目录内文件。
+
+    性能要点：不再对每个进程调用 open_files()（那要枚举句柄表，实测全程 26 秒），
+    先用「映像名快筛 + exe 路径比对」，占用者交给 Restart Manager（毫秒级）补充。
+    '''
     norm_target = config.normalize_path(target_dir)
     prefix = norm_target.rstrip('/') + '/'
+    exe_names = set()
+    try:
+        for f in _collect_files(target_dir):
+            if f.lower().endswith('.exe'):
+                exe_names.add(os.path.basename(f).lower())
+    except Exception:
+        pass
     matched = []
-    for proc in psutil.process_iter():
-        
+    for proc in psutil.process_iter(['pid', 'name']):
+        try:
+            name = (proc.info.get('name') or '').lower()
+        except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.ZombieProcess, OSError):
+            continue
+        # 名字都不在目录里的 exe 名单中，先查 exe 路径；路径也拿不到就跳过
+        need_exe = name in exe_names
         try:
             exe = proc.exe() or ''
         except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.ZombieProcess, OSError):
+            if need_exe:
+                matched.append(proc)
             continue
-
-        hit = False
-        if exe:
-            norm_exe = config.normalize_path(exe)
-            hit = norm_exe == norm_target or norm_exe.startswith(prefix)
-        if not hit:
-            for p in _open_file_paths(proc):
-                if p == norm_target or p.startswith(prefix):
-                    hit = True
-                    break
-        if hit:
+        if not exe:
+            if need_exe:
+                matched.append(proc)
+            continue
+        norm_exe = config.normalize_path(exe)
+        if norm_exe == norm_target or norm_exe.startswith(prefix) or need_exe:
             matched.append(proc)
     return matched
 
@@ -239,26 +252,39 @@ def _match_by_image_names(target_dir):
 
 
 def _match_process_by_file(target_file):
-    '''按精确路径、同名 stem 或打开句柄匹配进程（单文件目标用）。'''
+    '''按精确路径、同名 stem 匹配进程（单文件目标用）。
+
+    性能要点：去掉对每个进程的 open_files() 全扫（实测 28 秒）；
+    先用「进程名 vs 目标名」快筛，只有名字对得上的才去取 exe 路径核对。
+    真正占用文件但名字无关的进程，由 Restart Manager 单独补充。
+    '''
     norm_target = config.normalize_path(target_file)
     stem = risk.stem_of(target_file)
+    base = os.path.basename(target_file).lower()
     matched = []
     seen = set()
-    for proc in psutil.process_iter():
-        
+    for proc in psutil.process_iter(['pid', 'name']):
+        try:
+            name = (proc.info.get('name') or '').lower()
+        except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.ZombieProcess, OSError):
+            continue
+        if not name:
+            continue
+        nstem = os.path.splitext(name)[0]
+        if name != base and nstem != (stem or ''):
+            continue
         try:
             exe = proc.exe() or ''
         except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.ZombieProcess, OSError):
+            exe = ''
+        if exe:
+            norm_exe = config.normalize_path(exe)
+            if not (norm_exe == norm_target or (stem and risk.stem_of(exe) == stem)):
+                continue
+        if proc.pid in seen:
             continue
-
-        hit = bool(exe) and config.normalize_path(exe) == norm_target
-        if not hit and stem and exe and risk.stem_of(exe) == stem:
-            hit = True
-        if not hit:
-            hit = norm_target in _open_file_paths(proc)
-        if hit and proc.pid not in seen:
-            matched.append(proc)
-            seen.add(proc.pid)
+        matched.append(proc)
+        seen.add(proc.pid)
     return matched
 
 
@@ -285,12 +311,19 @@ _SHRED_RANDOM_PASSES = 3
 _SHRED_PATTERN_PASSES = (None,) * _SHRED_RANDOM_PASSES + (0,)
 
 def _long_path(path):
-    '''加 `\\?\\` 长路径前缀，绕过 MAX_PATH 260 限制；UNC 路径单独处理。'''
+    '''加 `\\?\\` 长路径前缀，绕过 MAX_PATH 260 限制；UNC 路径单独处理。
+
+    注意：U 盘 / exFAT 对 `\\?\` 前缀的支持并不完整——实测带前缀的
+    rmdir 会「报告成功但目录还在」。所以只在真的接近 260 时才加前缀，
+    普通路径一律用原样，兼容性最好。
+    '''
     if not path:
         return path
     if path.startswith('\\\\?\\'):
         return path
     abs_p = os.path.abspath(path)
+    if len(abs_p) < 248:
+        return abs_p
     if abs_p.startswith('\\\\'):
         return '\\\\?\\UNC\\' + abs_p[2:]
     return '\\\\?\\' + abs_p
@@ -528,6 +561,21 @@ def _try_rename_temp(path):
 
 def _remove_file(path, failed):
     """先普通删除尝试；删不掉则夺权 → 大块覆写随机乱码截断 → 再删；最后改名兜底。"""
+    # 第一步：直接删。绝大多数文件一次系统调用就搞定，不做多余的
+    # 属性/权限往返——2000 个小文件那样逐文件查属性会把整体拖到 11 秒。
+    # 杀软实时扫描偶尔会锁住文件几百毫秒，所以直删给三次机会，
+    # 失败不再立刻走「覆写」这种又慢又费 U 盘的重路径。
+    for attempt in range(3):
+        try:
+            os.remove(path)
+            return True
+        except FileNotFoundError:
+            return True
+        except Exception:
+            if attempt < 2:
+                time.sleep(0.05 * (attempt + 1))
+                continue
+
     if os.path.islink(path) or _is_reparse(path):
         try:
             os.remove(_long_path(path))
@@ -536,7 +584,7 @@ def _remove_file(path, failed):
             failed.append(path)
             return False
 
-    # 第一步：先尝试普通删除（清只读/隐藏/系统属性后直接删）
+    # 第二步：清只读/隐藏/系统属性后再删
     _reset_attrs(path)
     try:
         os.chmod(path, stat.S_IWRITE | stat.S_IREAD)
@@ -547,10 +595,10 @@ def _remove_file(path, failed):
     except Exception:
         pass
 
-    # 第二步：普通删除失败 → 先夺取所有权并授予完全控制
+    # 第三步：普通删除失败 → 先夺取所有权并授予完全控制
     _grant_full_control(path)
     _reset_attrs(path)
-    # 第三步：按大块覆写随机乱码（末遍补 0 并补满簇尾空隙），再截断为 0
+    # 第四步：按大块覆写随机乱码（末遍补 0 并补满簇尾空隙），再截断为 0
     _shred_file(path)
     _reset_attrs(path)
 
@@ -580,7 +628,6 @@ def _delete_target(path, is_dir):
     '''
     failed = []
     if is_dir:
-        _grant_full_control(path)
         (files, dirs) = _collect_tree(path)
         for f in files:
             _remove_file(f, failed)
@@ -595,6 +642,25 @@ def _delete_target(path, is_dir):
             os.rmdir(_long_path(path))
         except Exception:
             failed.append(path)
+        # 目录还在才夺权重试一次：普通目录根本用不到这一步，
+        # 每次删除都先 icacls 一遍在 U 盘上要多花好几秒。
+        if os.path.exists(path):
+            failed = []
+            _grant_full_control(path)
+            (files2, dirs2) = _collect_tree(path)
+            for f in files2:
+                _remove_file(f, failed)
+            for d in sorted(dirs2, key=len, reverse=True):
+                _reset_attrs(d)
+                try:
+                    os.rmdir(_long_path(d))
+                except Exception:
+                    failed.append(d)
+            _reset_attrs(path)
+            try:
+                os.rmdir(_long_path(path))
+            except Exception:
+                failed.append(path)
         if not os.path.exists(path):
             return ('deleted', '已删除', [])
         return ('partial', '部分文件被占用或受保护，未删干净', _list_tree(path))
@@ -672,9 +738,91 @@ def _schedule_reboot_delete(items):
     return (scheduled, failed)
 
 
-def close_and_drop(file_paths, self_pid):
+def cleanup_residual(rec):
+    '''文件已经删掉之后的附加清理：残留服务、自启项、启动文件夹、防火墙规则、
+    计划任务、厂商注册表。
+
+    单独跑的原因：这里要调 PowerShell 与 schtasks 做全量枚举，单项 6~7 秒，
+    放在删除主流程里会让「删一个 11 字节文件」等三十多秒。拆出来后文件秒删，
+    界面先给结果，这一段在后台慢慢补，结果追加进 rec。
+    '''
+    lookup = rec.get('target') or rec.get('path') or ''
+    if not lookup:
+        rec['residual_done'] = True
+        return rec
+    stem = risk.stem_of(lookup)
+    norm_lookup = config.normalize_path(lookup)
+    brand_keys = [stem]
+    for token in ('360', '2345', 'qihoo', 'qhsafe', 'ludashi'):
+        if (token in norm_lookup or token in stem) and token not in brand_keys:
+            brand_keys.append(token)
+
+    # 残留服务：指向已删路径的服务 / 驱动服务
+    seen_svc = set()
+    for s in rec.get('services') or []:
+        if s.get('name'):
+            seen_svc.add(s['name'])
+    for key in brand_keys:
+        for svc in list(services.match_services(lookup, key)) + list(services.match_driver_services(lookup, key)):
+            name = svc.get('name')
+            if not name or name in seen_svc:
+                continue
+            seen_svc.add(name)
+            (ok_s, msg) = services.delete_service(name)
+            rec.setdefault('services', []).append({
+                'name': name,
+                'status': 'removed' if ok_s else 'denied',
+                'reason': msg })
+
+    for item in services.match_startup(lookup, stem):
+        (ok_k, msg) = services.delete_startup_value(item)
+        rec.setdefault('startups', []).append({
+            'name': item['value_name'],
+            'status': 'removed' if ok_k else 'denied',
+            'reason': msg })
+    for lnk in services.match_startup_folder(lookup, stem):
+        (ok_f, msg_f) = services.delete_startup_file(lnk['path'])
+        rec.setdefault('startup_files', []).append({
+            'name': lnk['name'],
+            'status': 'removed' if ok_f else 'denied',
+            'reason': msg_f })
+    for rule in services.match_firewall_rules(lookup, stem):
+        (ok_w, msg_w) = services.delete_firewall_rule(rule['name'])
+        rec.setdefault('firewall', []).append({
+            'name': rule['display'] or rule['name'],
+            'status': 'removed' if ok_w else 'denied',
+            'reason': msg_w })
+    (deleted_tasks, task_errors) = services.delete_matching_tasks(lookup, stem)
+    for t in deleted_tasks:
+        rec.setdefault('tasks', []).append({
+            'name': t,
+            'status': 'removed',
+            'reason': '已删除计划任务' })
+    for e in task_errors:
+        rec.setdefault('tasks', []).append({
+            'name': '',
+            'status': 'denied',
+            'reason': e })
+    try:
+        from . import uninstaller
+        for reg in uninstaller.match_vendor_reg(lookup, stem):
+            (ok_r, msg_r) = uninstaller.delete_reg_key_by_path(reg['hive'], reg['path'])
+            rec.setdefault('regs', []).append({
+                'name': reg['path'],
+                'status': 'removed' if ok_r else 'denied',
+                'reason': msg_r })
+    except Exception:
+        pass
+
+    rec['residual_done'] = True
+    return rec
+
+
+def close_and_drop(file_paths, self_pid, do_residual=True):
     '''对拖入的文件/文件夹/快捷方式逐个清理。
 
+    do_residual=False 时只做「保护检查 + 删除」，残留清理留给
+    run_residual_cleanup() 在后台补——界面可以先拿到删除结果。
     返回结果列表，每条：
         path, name, target, family, status, reason, procs, services, startups, tasks
     status: deleted / protected / missing / bad_type / delete_failed / partial
@@ -718,6 +866,19 @@ def close_and_drop(file_paths, self_pid):
         lookup = target or path
         lookup_is_dir = os.path.isdir(lookup)
         stem = risk.stem_of(lookup)
+
+        # ---- 快速路径：直接删 ----
+        # 绝大多数目标没被占用，先删掉再谈别的：实测正常文件 3~800ms 就完事，
+        # 而「先扫全机进程 + 服务 + 防火墙 + 计划任务」要三十多秒。
+        (st_fast, rsn_fast, rem_fast) = _delete_target(path, is_dir)
+        if st_fast in ('deleted', 'missing'):
+            rec['status'] = st_fast
+            rec['reason'] = rsn_fast
+            rec['remaining'] = rem_fast[:10]
+            rec['residual_pending'] = True
+            results.append(rec)
+            continue
+        # ---- 慢路径：删不掉才去找占用、停服务、杀进程，然后重删 ----
         brand_keys = [
             stem]
         norm_lookup = config.normalize_path(lookup)
@@ -813,46 +974,9 @@ def close_and_drop(file_paths, self_pid):
                     denied_procs += 1
             except Exception:
                 pass
-        for item in services.match_startup(lookup, stem):
-            (ok_k, msg) = services.delete_startup_value(item)
-            rec['startups'].append({
-                'name': item['value_name'],
-                'status': 'removed' if ok_k else 'denied',
-                'reason': msg })
-        for lnk in services.match_startup_folder(lookup, stem):
-            (ok_f, msg_f) = services.delete_startup_file(lnk['path'])
-            rec['startup_files'].append({
-                'name': lnk['name'],
-                'status': 'removed' if ok_f else 'denied',
-                'reason': msg_f })
-        for rule in services.match_firewall_rules(lookup, stem):
-            (ok_w, msg_w) = services.delete_firewall_rule(rule['name'])
-            rec['firewall'].append({
-                'name': rule['display'] or rule['name'],
-                'status': 'removed' if ok_w else 'denied',
-                'reason': msg_w })
-        (deleted_tasks, task_errors) = services.delete_matching_tasks(lookup, stem)
-        for t in deleted_tasks:
-            rec['tasks'].append({
-                'name': t,
-                'status': 'removed',
-                'reason': '已删除计划任务' })
-        for e in task_errors:
-            rec['tasks'].append({
-                'name': '',
-                'status': 'denied',
-                'reason': e })
-        
-        try:
-            from . import uninstaller
-            for reg in uninstaller.match_vendor_reg(lookup, stem):
-                (ok_r, msg_r) = uninstaller.delete_reg_key_by_path(reg['hive'], reg['path'])
-                rec['regs'].append({
-                    'name': reg['path'],
-                    'status': 'removed' if ok_r else 'denied',
-                    'reason': msg_r })
-        except Exception:
-            pass
+        # 自启 / 启动文件夹 / 防火墙 / 计划任务 / 厂商注册表 这几段要跑
+        # PowerShell 与 schtasks，单项 6~7 秒，已挪到 cleanup_residual()：
+        # 文件先删干净、界面先出结果，残留再在后台慢慢收拾。
 
         if procs or rec['services']:
             time.sleep(0.5)
@@ -877,6 +1001,27 @@ def close_and_drop(file_paths, self_pid):
                     rec['reason'] += '；' + '；'.join(( f['reason'] for f in failed[:3] ))
             if denied_procs:
                 rec['reason'] += '（有进程未能结束，可能正占用文件）'
+        rec['residual_pending'] = True
         results.append(rec)
+    if do_residual:
+        run_residual_cleanup(results)
+    return results
+
+
+def run_residual_cleanup(results, on_item=None):
+    '''对已删除的目标补做残留清理；on_item(rec) 可用来逐项回传进度。'''
+    for rec in results:
+        if not rec.get('residual_pending'):
+            continue
+        try:
+            cleanup_residual(rec)
+        except Exception as exc:
+            rec['residual_error'] = str(exc)
+        rec['residual_pending'] = False
+        if on_item:
+            try:
+                on_item(rec)
+            except Exception:
+                pass
     return results
 

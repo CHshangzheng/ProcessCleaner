@@ -170,8 +170,15 @@ class _JunkCleanWorker(QObject):
 
 
 class _DropExecWorker(QObject):
-    '''后台逐项执行「结束进程并删除」，避免界面未响应。'''
+    '''后台逐项执行「结束进程并删除」，避免界面未响应。
+
+    分两段跑：先只做删除（正常文件几毫秒到一秒），立刻把结果发出去让界面更新；
+    再慢慢补残留清理（服务、自启、防火墙、计划任务等要跑 PowerShell，单项十几秒），
+    每清完一项就回传一次，界面不用干等。
+    '''
     progress = Signal(int, int, str, str)
+    deleted = Signal(list)
+    residual = Signal(dict)
     done = Signal(list)
     
     def __init__(self, paths, self_pid):
@@ -189,7 +196,7 @@ class _DropExecWorker(QObject):
             
             try:
                 results.extend(droptarget.close_and_drop([
-                    p], self.self_pid))
+                    p], self.self_pid, do_residual=False))
                 continue
             except Exception as exc:
                 results.append({
@@ -208,8 +215,19 @@ class _DropExecWorker(QObject):
                     'regs': [] })
                 continue
 
-            self.done.emit(results)
-            return None
+        # 删除阶段先交卷：卡片状态、统计、黑洞完成动效都在这时更新
+        self.deleted.emit(results)
+        # 残留清理慢慢来，逐项回传
+        for rec in results:
+            if not rec.get('residual_pending'):
+                continue
+            try:
+                droptarget.cleanup_residual(rec)
+            except Exception as exc:
+                rec['residual_error'] = str(exc)
+            rec['residual_pending'] = False
+            self.residual.emit(rec)
+        self.done.emit(results)
 
 
 
@@ -1414,18 +1432,23 @@ class MainWindow(QMainWindow):
         # 只摘掉布局项，不改父级：setParent(None) 会把卡片变成游离顶层窗口，
         # 解释器退出时容易在 Qt 析构阶段崩。
         while self.drop_grid.count():
-            self.drop_grid.takeAt(0)
+            item = self.drop_grid.takeAt(0)
+            old = item.widget()
+            if old is not None:
+                old.hide()
         if not self._cards:
             self.drop_empty = QLabel('黑洞还是空的。拖入文件，或点右上角选择。')
             self.drop_empty.setStyleSheet('color:#5f7086; padding:10px; background:transparent;')
             self.drop_empty.setAlignment(Qt.AlignCenter)
             self.drop_grid.addWidget(self.drop_empty, 0, 0)
+            self.drop_empty.show()
             return None
         # 列数按可用宽度自适应，避免右侧大片空黑
         avail = self.drop_scroll.viewport().width() if self.drop_scroll else 1000
         cols = max(2, min(4, max(1, int(avail // 340))))
         for idx, card in enumerate(self._cards.values()):
             self.drop_grid.addWidget(card, idx // cols, idx % cols)
+            card.show()
 
     
     def _remove_card(self, path):
@@ -1455,18 +1478,20 @@ class MainWindow(QMainWindow):
             self.drop_summary.setText('黑洞还是空的。把程序快捷方式或文件拖到上方黑洞区域。')
             return None
         self.btn_drop_action.setEnabled(False)
-        self.drop_summary.setText('正在停服务、结束进程并粉碎…界面不会卡，可以切到别的页签等。')
+        self.drop_summary.setText('正在吞食…界面不会卡，可以切到别的页签等。')
         for card in self._cards.values():
             card.set_status('pending')
-        self.blackhole.set_state('processing')
-        self.blackhole.set_progress(0.0)
         paths = list(self._cards.keys())
+        # 黑洞从普通面板里「诞生」，待删文件逐个从底边升起被吸进去
+        self.blackhole.start_feeding([os.path.basename(str(p).rstrip('\\/')) or str(p) for p in paths])
         self._drop_thread = QThread(self)
         self._drop_worker = _DropExecWorker(paths, os.getpid())
         self._drop_worker.moveToThread(self._drop_thread)
         self._drop_thread.started.connect(self._drop_worker.run)
         self._drop_worker.progress.connect(self._on_drop_progress)
-        self._drop_worker.done.connect(self._on_drop_done)
+        self._drop_worker.deleted.connect(self._on_drop_done)
+        self._drop_worker.residual.connect(self._on_drop_residual)
+        self._drop_worker.done.connect(self._on_drop_finished)
         self._drop_worker.done.connect(self._drop_thread.quit)
         self._drop_thread.start()
 
@@ -1524,9 +1549,36 @@ class MainWindow(QMainWindow):
         self.btn_drop_action.setEnabled(True)
         self.blackhole.set_progress(1.0)
         self.blackhole.set_state('done')
-        QTimer.singleShot(2600, lambda: self.blackhole.set_state('idle'))
+        QTimer.singleShot(3800, lambda: self.blackhole.set_state('idle'))
         self._update_drop_stats()
         self.refresh()
+
+    
+    def _on_drop_residual(self, rec):
+        '''单项残留清理跑完了（服务/自启/任务/防火墙/注册表），只补文字不动卡片。'''
+        removed = 0
+        for key in ('services', 'startups', 'startup_files', 'tasks', 'firewall', 'regs'):
+            for it in rec.get(key) or []:
+                if it.get('status') == 'removed':
+                    removed += 1
+        card = self._cards.get(rec.get('path'))
+        if card is not None and removed:
+            extra = card.detail.text()
+            card.detail.setText((extra + '\n' if extra else '') + f'''顺带清掉残留 {removed} 项''')
+            card.detail.setVisible(True)
+        if removed:
+            self._residual_removed = getattr(self, '_residual_removed', 0) + removed
+            base = self.drop_summary.text() or ''
+            line = f'''已顺带清掉残留 {self._residual_removed} 项（服务/自启/计划任务/防火墙/注册表）。'''
+            if '已顺带清掉残留' in base:
+                base = base.split('\n已顺带清掉残留')[0]
+            self.drop_summary.setText(base + '\n' + line)
+
+    
+    def _on_drop_finished(self, results):
+        '''残留阶段全部结束：线程收尾，把“还在清残留”的提示收掉。'''
+        self._residual_removed = 0
+        self._drop_worker = None
 
     (PT_LEVEL, PT_KIND, PT_NAME, PT_PID, PT_REASON, PT_PATH) = range(6)
     PT_HEADERS = [
