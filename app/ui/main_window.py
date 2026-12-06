@@ -16,6 +16,7 @@ import time
 import ctypes
 import queue
 import threading
+import urllib.request
 import psutil
 from PySide6.QtCore import Qt, QObject, QThread, QTimer, Signal
 from PySide6.QtGui import QColor, QIcon, QPalette
@@ -475,6 +476,47 @@ UPDATE_URL = 'https://github.com/CHshangzheng/ProcessCleaner/releases/latest/dow
 UPDATE_REPO_TEXT = 'https://github.com/CHshangzheng/ProcessCleaner'
 
 
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+def _resolve_update_url():
+    """优先走 api.github.com 解析出存储域直链。
+
+    部分网络（如本机）github.com 主域被拦截，但 api 域与
+    release-assets.githubusercontent.com 存储域可达；
+    解析失败时回退到 latest/download 常规链接。
+    """
+    import json
+    import urllib.error
+    ua = {'User-Agent': 'ProcessCleaner-Updater'}
+    try:
+        req = urllib.request.Request(
+            'https://api.github.com/repos/CHshangzheng/ProcessCleaner/releases/latest',
+            headers=dict(ua, Accept='application/vnd.github+json'))
+        with urllib.request.urlopen(req, timeout=30) as r:
+            rel = json.load(r)
+        asset = None
+        for a in rel.get('assets') or []:
+            if a.get('name') == 'ProcessCleaner.exe':
+                asset = a
+                break
+        if asset and asset.get('url'):
+            req2 = urllib.request.Request(asset['url'], headers=dict(ua, Accept='application/octet-stream'))
+            opener = urllib.request.build_opener(_NoRedirect())
+            try:
+                with opener.open(req2, timeout=30) as r2:
+                    return r2.geturl()
+            except urllib.error.HTTPError as e:
+                loc = e.headers.get('Location') if e.code in (301, 302, 303, 307, 308) else None
+                if loc:
+                    return loc
+    except Exception:
+        pass
+    return UPDATE_URL
+
+
 class _UpdateWorker(QThread):
     """后台下载最新 exe，校验后回传结果，不卡界面。"""
     done = Signal(dict)
@@ -485,7 +527,8 @@ class _UpdateWorker(QThread):
         import tempfile
         import urllib.request
         try:
-            req = urllib.request.Request(UPDATE_URL, headers={'User-Agent': 'ProcessCleaner-Updater'})
+            url = _resolve_update_url()
+            req = urllib.request.Request(url, headers={'User-Agent': 'ProcessCleaner-Updater'})
             tmp = os.path.join(tempfile.gettempdir(), 'ProcessCleaner.update.exe')
             with urllib.request.urlopen(req, timeout=180) as r:
                 with open(tmp, 'wb') as f:
