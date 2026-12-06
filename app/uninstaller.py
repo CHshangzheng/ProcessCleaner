@@ -379,6 +379,28 @@ def _location_from_command(cmd):
     return ''
 
 
+def is_security_product(app):
+    '''安全软件识别：这类产品有内核级自我保护，强杀进程/强删文件会卡死或被拒。
+
+    本工具对它们只做一件事：运行它自己的卸载程序（走 run_uninstall）。
+    强行结束或删除文件不会成功，还会把界面拖到未响应，因此「清残留」前先拦下。
+    '''
+    if not isinstance(app, dict):
+        return False
+    name = (app.get('raw_name') or app.get('name') or '').lower()
+    pub = (app.get('raw_publisher') or app.get('publisher') or '').lower()
+    loc = (app.get('location') or '').lower().replace('/', '\\')
+    blob = f'{name} {pub} {loc}'
+    for t in ('360安全卫士', '360安全', '360杀毒', '360safe', '360sd',
+              'zhudongfangyu', 'qhsafe', 'huorong', '火绒', 'hipsda',
+              'kingsoft', '金山毒霸', 'kxe', 'rising', '瑞星',
+              'kaspersky', '卡巴斯基', 'mcafee', '迈克菲', '麦咖啡',
+              'norton', '诺顿', 'symantec', 'avast', 'avg'):
+        if t in blob:
+            return True
+    return False
+
+
 def run_uninstall(app, silent = True):
     '''执行卸载命令；返回 (ok, message)。
 

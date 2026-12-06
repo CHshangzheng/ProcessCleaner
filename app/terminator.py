@@ -100,6 +100,24 @@ def _log(line):
         f.write(f'[{_ts()}] {line}\n')
 
 
+def _system_kill(pid):
+    """SYSTEM 身份强杀（最后兜底），返回是否已结束。
+
+    普通 kill 被拒（AccessDenied）时调用：SYSTEM 令牌 22 项特权全开，
+    对服务进程、其他账户进程、受保护 DACL 的进程成功率明显更高。
+    通过 schtasks 临时任务执行，每次约 3~5 秒，只对真被拒的进程调用。
+    """
+    try:
+        from . import elevate
+        elevate.run_as_system('taskkill /f /pid %d' % pid, timeout=20)
+        try:
+            return not psutil.pid_exists(pid)
+        except Exception:
+            return False
+    except Exception:
+        return False
+
+
 def terminate_one(info, self_pid):
     '''结束单个进程，返回结果 dict。
 
@@ -162,9 +180,14 @@ def terminate_one(info, self_pid):
             reason = '已结束'
             error = None
         except psutil.AccessDenied:
-            status = 'denied'
-            reason = '权限不足或受系统保护'
-            error = 'AccessDenied'
+            if _system_kill(info.pid):
+                status = 'ended'
+                reason = '已结束（SYSTEM 权限强杀）'
+                error = None
+            else:
+                status = 'denied'
+                reason = '权限不足或受系统保护'
+                error = 'AccessDenied'
         except psutil.NoSuchProcess:
             status = 'already_gone'
             reason = '进程已自行退出'

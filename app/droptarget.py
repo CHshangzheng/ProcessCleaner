@@ -559,6 +559,50 @@ def _try_rename_temp(path):
     return None
 
 
+def _posix_delete(path):
+    """POSIX 语义删除（Win10 1607+）：对“正被打开但没独占锁”的文件也有效。
+
+    用 CreateFileW 拿到 DELETE 权限句柄，再 SetFileInformationByHandle(
+    FileDispositionInfoEx = 21) 设置 FILE_DISPOSITION_FLAG_DELETE |
+    POSIX_SEMANTICS | IGNORE_READONLY。命名空间立即移除，句柄关闭后空间回收。
+    独占锁（FILE_SHARE_NONE）的持有者仍会挡住 CreateFileW，返回 False 不报错。
+    """
+    k32 = ctypes.windll.kernel32
+    GENERIC_DELETE = 0x00010000
+    FILE_SHARE_ALL = 0x00000007
+    OPEN_EXISTING = 3
+    FILE_FLAG_BACKUP_SEMANTICS = 0x02000000
+    INVALID_HANDLE = ctypes.c_void_p(-1).value
+    try:
+        k32.CreateFileW.argtypes = [wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD,
+                                    ctypes.c_void_p, wintypes.DWORD, wintypes.DWORD,
+                                    wintypes.HANDLE]
+        k32.CreateFileW.restype = wintypes.HANDLE
+        k32.SetFileInformationByHandle.argtypes = [wintypes.HANDLE, ctypes.c_int,
+                                                   ctypes.c_void_p, wintypes.DWORD]
+        k32.SetFileInformationByHandle.restype = wintypes.BOOL
+
+        class FILE_DISPOSITION_INFO_EX(Structure):
+            _fields_ = [('Flags', wintypes.DWORD)]
+
+        h = k32.CreateFileW(_long_path(path), GENERIC_DELETE, FILE_SHARE_ALL, None,
+                            OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, None)
+        if not h or h == INVALID_HANDLE:
+            return False
+        try:
+            for flags in (0x1 | 0x2 | 0x4, 0x1 | 0x2 | 0x4 | 0x8):
+                info = FILE_DISPOSITION_INFO_EX()
+                info.Flags = flags
+                if k32.SetFileInformationByHandle(h, 21, ctypes.byref(info),
+                                                  ctypes.sizeof(info)):
+                    return True
+            return False
+        finally:
+            k32.CloseHandle(h)
+    except Exception:
+        return False
+
+
 def _remove_file(path, failed):
     """先普通删除尝试；删不掉则夺权 → 大块覆写随机乱码截断 → 再删；最后改名兜底。"""
     # 第一步：直接删。绝大多数文件一次系统调用就搞定，不做多余的
@@ -598,6 +642,14 @@ def _remove_file(path, failed):
     # 第三步：普通删除失败 → 先夺取所有权并授予完全控制
     _grant_full_control(path)
     _reset_attrs(path)
+
+    # 第三步半：POSIX 语义删除——能删“正被普通打开、但没独占锁”的文件
+    # （日志/缓存/正在运行的 dll 常见这种情况）。命名空间立即移除，
+    # 句柄关闭后空间回收。失败不报错，继续走覆写兜底。
+    if _posix_delete(path):
+        if not os.path.exists(path):
+            return True
+
     # 第四步：按大块覆写随机乱码（末遍补 0 并补满簇尾空隙），再截断为 0
     _shred_file(path)
     _reset_attrs(path)
@@ -628,39 +680,43 @@ def _delete_target(path, is_dir):
     '''
     failed = []
     if is_dir:
+        # 「大树刨根」：先删最深的叶子文件，目录空一层刨一层，
+        # 删不动的下一轮只重试失败的，不再全树重扫。
         (files, dirs) = _collect_tree(path)
-        for f in files:
-            _remove_file(f, failed)
-        for d in sorted(dirs, key=len, reverse=True):
-            _reset_attrs(d)
-            try:
-                os.rmdir(_long_path(d))
-            except Exception:
-                failed.append(d)
-        _reset_attrs(path)
-        try:
-            os.rmdir(_long_path(path))
-        except Exception:
-            failed.append(path)
-        # 目录还在才夺权重试一次：普通目录根本用不到这一步，
-        # 每次删除都先 icacls 一遍在 U 盘上要多花好几秒。
-        if os.path.exists(path):
-            failed = []
-            _grant_full_control(path)
-            (files2, dirs2) = _collect_tree(path)
-            for f in files2:
-                _remove_file(f, failed)
-            for d in sorted(dirs2, key=len, reverse=True):
+        depth = lambda p: p.count(os.sep)
+        files.sort(key=depth, reverse=True)
+        pending_dirs = sorted(dirs, key=depth, reverse=True) + [path]
+        pending_files = files
+        for attempt in range(3):
+            if attempt == 1:
+                # 第二轮前夺权：ACL 拒绝的在这一轮放行
+                _grant_full_control(path)
+            elif attempt == 2:
+                # 第三轮前小睡：刚被结束的进程释放句柄有延迟
+                time.sleep(0.4)
+            failed_files = []
+            for f in pending_files:
+                _remove_file(f, failed_files)
+            pending_files = [f for f in failed_files if os.path.exists(f)]
+            still_dirs = []
+            for d in pending_dirs:
                 _reset_attrs(d)
                 try:
                     os.rmdir(_long_path(d))
                 except Exception:
-                    failed.append(d)
-            _reset_attrs(path)
-            try:
-                os.rmdir(_long_path(path))
-            except Exception:
-                failed.append(path)
+                    still_dirs.append(d)
+            pending_dirs = still_dirs
+            if not pending_files and not pending_dirs:
+                break
+            if not os.path.exists(path):
+                break
+            if not pending_files and pending_dirs:
+                # 目录还在但清单里没有失败文件：可能有隐藏/新建文件，补扫一次
+                (f2, d2) = _collect_tree(path)
+                pending_files = sorted(f2, key=depth, reverse=True)
+                pending_dirs = sorted(set(pending_dirs) | set(d2), key=depth, reverse=True)
+                if path not in pending_dirs:
+                    pending_dirs.append(path)
         if not os.path.exists(path):
             return ('deleted', '已删除', [])
         return ('partial', '部分文件被占用或受保护，未删干净', _list_tree(path))
@@ -705,8 +761,8 @@ def _schedule_reboot_delete(items):
             dirs.append(p)
         else:
             files.append(p)
-    files.sort(key = (lambda x: -len(x)))
-    dirs.sort(key = (lambda x: -len(x)))
+    files.sort(key = (lambda x: -x.count(os.sep)))
+    dirs.sort(key = (lambda x: -x.count(os.sep)))
     for p in files + dirs:
         if not os.path.exists(p):
             continue
@@ -982,6 +1038,18 @@ def close_and_drop(file_paths, self_pid, do_residual=True):
             time.sleep(0.5)
         (del_status, del_reason, remaining) = _delete_target(path, is_dir)
         rec['remaining'] = remaining[:10]
+        # 普通删除 → 夺权 → POSIX → 覆写 全部失败后，最后试一次 SYSTEM 身份强删：
+        # SYSTEM 令牌特权全开，对 TrustedInstaller 之外、被其他账户/服务占住的目标最有效。
+        if del_status not in ('deleted', 'missing'):
+            try:
+                from . import elevate
+                (sys_ok, sys_msg) = elevate.delete_as_system([path])
+            except Exception as exc:
+                (sys_ok, sys_msg) = (False, str(exc))
+            if sys_ok or not os.path.exists(path):
+                del_status = 'deleted'
+                del_reason = 'SYSTEM 权限强制删除'
+                rec['remaining'] = []
         if del_status in ('deleted', 'missing'):
             rec['status'] = del_status
             rec['reason'] = del_reason
