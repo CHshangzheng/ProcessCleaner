@@ -58,7 +58,7 @@ class SplashBoard(QDialog):
 
         # 标题
         outer.addStretch(1)
-        head = QLabel('后台进程清理器')
+        head = QLabel('后台进程处理器')
         head.setStyleSheet('color:#f8fafc; font-size:30px; font-weight:800;')
         outer.addWidget(head)
 

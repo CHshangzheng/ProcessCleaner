@@ -17,7 +17,7 @@ from PySide6.QtWidgets import QApplication
 
 def main():
     app = QApplication(sys.argv)
-    app.setApplicationName('后台进程清理器')
+    app.setApplicationName('后台进程处理器')
     win = MainWindow()
     win.show()
     sys.exit(app.exec())

@@ -65,6 +65,7 @@ class ProBalanceEngine:
         self.self_pid = self_pid
         self.mode = mode
         self.enabled = False
+        self.ignore_whitelist = False           # 仅“用户保护名单”可被忽略，系统关键进程永远不动
         self.tracked: dict[int, _Tracked] = {}
         self._observing: dict[int, dict] = {}   # pid -> {since, ticks}
         self._boost_obs: dict[int, int] = {}    # pid -> 连续满足 boost 条件的秒数
@@ -192,7 +193,7 @@ class ProBalanceEngine:
 
     def _boost_eligible(self, info, fg_pid: int) -> bool:
         """强力档候选：无窗口、非保护、非前台、非自身、非高优先级。"""
-        if info.protected or info.restricted or info.has_window:
+        if self._is_protected(info) or info.restricted or info.has_window:
             return False
         if info.pid == fg_pid or info.pid == self.self_pid:
             return False
@@ -239,8 +240,16 @@ class ProBalanceEngine:
             self._note(f'结束进程异常：{exc}')
             return False
 
+    def _is_protected(self, info) -> bool:
+        """三层保护：系统关键进程永远跳过；用户白名单可按开关忽略。"""
+        if not info.protected:
+            return False
+        if self.ignore_whitelist and info.protect_reason == '用户保护名单':
+            return False
+        return True
+
     def _eligible(self, info, fg_pid: int) -> bool:
-        if info.protected or info.restricted or info.has_window:
+        if self._is_protected(info) or info.restricted or info.has_window:
             return False
         if info.pid == fg_pid or info.pid == self.self_pid:
             return False

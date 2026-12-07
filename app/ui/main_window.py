@@ -1,7 +1,7 @@
 # Source Generated with Decompyle++
 # File: main_window.pyc (Python 3.10)
 
-'''main_window.py — 后台进程清理器主界面（PySide6，面向新手）。
+'''main_window.py — 后台进程处理器主界面（PySide6，面向新手）。
 
 界面口径：
     - 可考虑关闭的排在前面，系统程序 / 正在使用的软件灰色沉底、不可勾选；
@@ -18,9 +18,9 @@ import queue
 import threading
 import urllib.request
 import psutil
-from PySide6.QtCore import Qt, QObject, QThread, QTimer, Signal
+from PySide6.QtCore import Qt, QObject, QThread, QTimer, Signal, QEvent, QPointF, QPropertyAnimation, QEasingCurve
 from PySide6.QtGui import QColor, QIcon, QPalette
-from PySide6.QtWidgets import QCheckBox, QComboBox, QFileDialog, QFrame, QGridLayout, QGroupBox, QHBoxLayout, QHeaderView, QLabel, QLineEdit, QMainWindow, QMessageBox, QPushButton, QScrollArea, QTabWidget, QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget
+from PySide6.QtWidgets import QCheckBox, QComboBox, QFileDialog, QFrame, QGraphicsDropShadowEffect, QGridLayout, QGroupBox, QHBoxLayout, QHeaderView, QLabel, QLineEdit, QMainWindow, QMessageBox, QPushButton, QScrollArea, QTabWidget, QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget
 from .. import collector, droptarget, drivers, elevate, junk_cleaner, kernel, memory_cleaner, netguard, patrol, probalance, priorities, risk, service_audit, services, terminator, uninstaller
 from .drop_cards import DropCard, dir_size, human_size
 from .blackhole import BlackHoleDrop
@@ -517,16 +517,92 @@ def _resolve_update_url():
     return UPDATE_URL
 
 
+class _Bouncer(QObject):
+    """按钮悬浮回弹：鼠标滑上去时阴影轻轻浮起、带一点过冲，不改布局。
+
+    用的是 OutBack 缓动，所以会有轻微“弹一下”的回弹感，
+    但幅度只有 3px 左右，不会晃眼。
+    """
+
+    def __init__(self, btn, lift=3.0, blur=16.0, dur=180):
+        super().__init__(btn)
+        self.btn = btn
+        self.lift = lift
+        self.blur = blur
+        eff = QGraphicsDropShadowEffect(btn)
+        eff.setColor(QColor(24, 36, 56, 80))
+        eff.setBlurRadius(0.0)
+        eff.setOffset(0.0, 0.0)
+        btn.setGraphicsEffect(eff)
+        self.eff = eff
+        self.a_blur = QPropertyAnimation(eff, b'blurRadius', self)
+        self.a_blur.setDuration(dur)
+        self.a_blur.setEasingCurve(QEasingCurve.OutBack)
+        self.a_off = QPropertyAnimation(eff, b'offset', self)
+        self.a_off.setDuration(dur)
+        self.a_off.setEasingCurve(QEasingCurve.OutBack)
+        btn.installEventFilter(self)
+
+    def eventFilter(self, obj, ev):
+        try:
+            if ev.type() == QEvent.Enter:
+                self._go(self.blur, self.lift)
+            elif ev.type() == QEvent.Leave:
+                self._go(0.0, 0.0)
+        except Exception:
+            pass
+        return False
+
+    def _go(self, blur, lift):
+        try:
+            self.a_blur.stop()
+            self.a_off.stop()
+            self.a_blur.setStartValue(float(self.eff.blurRadius()))
+            self.a_blur.setEndValue(float(blur))
+            self.a_off.setStartValue(self.eff.offset())
+            self.a_off.setEndValue(QPointF(0.0, -float(lift)))
+            self.a_blur.start()
+            self.a_off.start()
+        except Exception:
+            pass
+
+
 class _UpdateWorker(QThread):
     """后台下载最新 exe，校验后回传结果，不卡界面。"""
     done = Signal(dict)
 
     def run(self):
         import hashlib
+        import json
         import sys as _sys
         import tempfile
         import urllib.request
         try:
+            # 先只取版本元信息，几十字节；大小一致就不下载 46MB
+            try:
+                api = 'https://api.github.com/repos/CHshangzheng/ProcessCleaner/releases/latest'
+                req0 = urllib.request.Request(api, headers={
+                    'User-Agent': 'ProcessCleaner-Updater',
+                    'Accept': 'application/vnd.github+json'})
+                with urllib.request.urlopen(req0, timeout=25) as r0:
+                    rel = json.load(r0)
+                asset = None
+                for a in rel.get('assets') or []:
+                    if a.get('name') == 'ProcessCleaner.exe':
+                        asset = a
+                        break
+                if asset is not None:
+                    try:
+                        local_size = os.path.getsize(_sys.executable)
+                    except Exception:
+                        local_size = 0
+                    if local_size and int(asset.get('size') or 0) == local_size:
+                        self.done.emit({'ok': True, 'same': True,
+                                        'msg': '已经是最新版（文件大小一致），不用下载 46MB。'})
+                        return
+            except Exception:
+                pass
+
             url = _resolve_update_url()
             req = urllib.request.Request(url, headers={'User-Agent': 'ProcessCleaner-Updater'})
             tmp = os.path.join(tempfile.gettempdir(), 'ProcessCleaner.update.exe')
@@ -665,7 +741,7 @@ class MainWindow(QMainWindow):
 
     
     def _setup_ui(self):
-        self.setWindowTitle('后台进程清理器')
+        self.setWindowTitle('后台进程处理器')
         # 窗口/任务栏图标：打包后从 _MEIPASS 读随包释放的 ico，源码运行读 app/icons
         try:
             import sys as _sys
@@ -685,7 +761,7 @@ class MainWindow(QMainWindow):
         outer.setContentsMargins(14, 12, 14, 12)
         outer.setSpacing(8)
         title_row = QHBoxLayout()
-        title = QLabel('后台进程清理器')
+        title = QLabel('后台进程处理器')
         title.setStyleSheet('font-size:20px; font-weight:700; color:#1f2a37;')
         subtitle = QLabel('结束顽固后台 · 清理垃圾 · 卸载残留，全部双击即用')
         subtitle.setStyleSheet('color:#6b7686; font-size:12px;')
@@ -803,10 +879,16 @@ class MainWindow(QMainWindow):
             '降优先级并自动结束：压下去还继续抢资源的，45 秒后结束。\n'
             '强力清理：后台程序内存超 350MB 或 CPU 持续超 25%，直接结束。')
         self.pb_mode.currentIndexChanged.connect(self.on_pb_mode_changed)
-        pb_tip = QLabel('系统程序、正在用的窗口、白名单和游戏一律不动；仅本次运行有效。')
+        pb_tip = QLabel('系统程序、正在用的窗口和游戏一律不动；仅本次运行有效。')
         pb_tip.setStyleSheet('color:#6b7686; font-size:12px;')
+        self.chk_ignore_wl = QCheckBox('连白名单一起清')
+        self.chk_ignore_wl.setToolTip('勾上后，白名单里的程序（豆包、DeepSeek、node 等）也会被自动处理；系统关键进程仍然永远不动。')
+        self.chk_ignore_wl.setStyleSheet('color:#be123c;')
+        self.chk_ignore_wl.toggled.connect(self.on_toggle_ignore_wl)
         pb_row.addWidget(pb_label)
         pb_row.addWidget(self.pb_mode)
+        pb_row.addSpacing(8)
+        pb_row.addWidget(self.chk_ignore_wl)
         pb_row.addSpacing(10)
         pb_row.addWidget(pb_tip)
         pb_row.addStretch(1)
@@ -848,6 +930,16 @@ class MainWindow(QMainWindow):
         self.audit_table.itemDoubleClicked.connect(self._dbl_audit)
         self.ua_table.itemDoubleClicked.connect(self._dbl_app)
         QTimer.singleShot(200, self._auto_load_apps)
+        self._install_bounce()
+
+    def _install_bounce(self):
+        """给所有按钮装上悬浮回弹效果。"""
+        try:
+            for b in self.findChildren(QPushButton):
+                if getattr(b, '_bouncer', None) is None:
+                    b._bouncer = _Bouncer(b)
+        except Exception:
+            pass
 
     
     def showEvent(self, event):
@@ -1739,6 +1831,14 @@ class MainWindow(QMainWindow):
         return None
 
     
+    def on_toggle_ignore_wl(self, checked):
+        self._pb_engine.ignore_whitelist = bool(checked)
+        if checked:
+            self.status.setText('已允许处理白名单程序：系统关键进程仍然不动。')
+        else:
+            self.status.setText('白名单已恢复保护。')
+        return None
+
     def _on_pb_tick(self):
         if not self._pb_engine.enabled:
             return None
