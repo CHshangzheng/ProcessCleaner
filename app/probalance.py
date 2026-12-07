@@ -1,15 +1,17 @@
 # -*- coding: utf-8 -*-
-'''probalance.py — 会话内 ProBalance 动态优先级调度器（阶段 3）。
+'''probalance.py — 后台进程处理器（原 ProBalance 动态优先级调度）。
 
-定位（与工具整体红线、DeepSeek 评审结论一致）：
+定位：
     - 会话内、纯内存状态，默认关闭；关闭或退出时全量还原；不落盘 journal/config；
-    - 只把“正常 / 高于正常”的后台进程降到“低于正常”，不碰高 / 实时优先级；
-    - 只降级、不结束进程；与结束进程模块通过可选回调互斥，结束前只移除跟踪、不还原；
-    - 不与巡检风险标签联动：候选只基于“CPU 持续超阈值 + 保护/受限/前台/窗口过滤”；
+    - 三档处理强度：
+        priority  只把“正常 / 高于正常”的后台进程降到“低于正常”，不结束；
+        standard  降级后仍持续高占用超过 KILL_AFTER_SECS 秒，结束它；
+        boost     后台进程内存超 BOOST_MEM_MB 或持续高 CPU，直接结束；
+    - 统一红线：系统程序、受保护进程、有窗口的、前台进程、自身、白名单一律不动；
     - 纯用户态、Win7 原生 API，不申请未文档化的 IO / 内存优先级。
 
-已知边界（阶段 4 再补）：GUI 被强杀时跟踪表丢失，被降进程保持“低于正常”直到
-进程退出或用户手动改回；同应用多进程只跳过前台 PID，其余后台进程仍可能被降。
+已知边界：GUI 被强杀时跟踪表丢失，被降进程保持“低于正常”直到
+进程退出或用户手动改回；同应用多进程只跳过前台 PID。
 '''
 import ctypes
 import time
@@ -25,6 +27,17 @@ RESTORE_AFTER_SECS = 20    # 降级后低于阈值持续 20 秒才还原，避�
 MAX_DOWNGRADE_SECS = 120   # 单次降级最长 2 分钟，到点强制还原进冷却
 COOLDOWN_SECS = 60         # 还原后 60 秒内不再降同一 PID
 MAX_DOWNGRADES_PER_PID = 3 # 单 PID 本会话降级次数上限，到上限标 blocked
+
+# —— 处理强度 ——
+MODE_OFF = 'off'
+MODE_PRIORITY = 'priority'   # 只降优先级
+MODE_STANDARD = 'standard'   # 降级后仍高占用 → 结束
+MODE_BOOST = 'boost'         # 内存/CPU 超线 → 直接结束
+
+KILL_AFTER_SECS = 45         # standard：降级后持续高占用超过 45 秒 → 结束
+BOOST_MEM_MB = 350.0         # boost：后台进程内存超过 350MB → 结束
+BOOST_CPU_PERCENT = 25.0     # boost：持续 CPU 超过 25%（单核基线）→ 结束
+BOOST_SUSTAIN_SECS = 8       # boost：连续满足 8 秒才动手，避开瞬时峰值
 
 _TICK_SECS = 1.0           # 主窗口 QTimer 节拍（秒）
 _SNAPSHOT_FRESH_SECS = 6.0 # 快照新鲜度：超时后只推进已跟踪项的计时
@@ -46,24 +59,30 @@ class _Tracked:
 
 
 class ProBalanceEngine:
-    '''会话内优先级调度状态机。线程约束：由主线程 QTimer 驱动，不在此开线程。'''
+    '''后台进程处理状态机。线程约束：由主线程 QTimer 驱动，不在此开线程。'''
 
-    def __init__(self, self_pid: int):
+    def __init__(self, self_pid: int, mode: str = MODE_PRIORITY):
         self.self_pid = self_pid
+        self.mode = mode
         self.enabled = False
         self.tracked: dict[int, _Tracked] = {}
         self._observing: dict[int, dict] = {}   # pid -> {since, ticks}
+        self._boost_obs: dict[int, int] = {}    # pid -> 连续满足 boost 条件的秒数
         self._blocked: set[int] = set()         # 达到次数上限，本会话不再降
-        self.engaged = False                    # 仅 UI：本会话是否曾降级
+        self.engaged = False                    # 仅 UI：本会话是否曾处理
+        self.killed = 0                         # 本会话结束的后台进程数
         self._last_infos = []
         self._last_snapshot_at = 0.0
         self._notes: list[str] = []             # 内存级排障日志，不写盘
 
     # ------------------------------------------------------------------ 开关
+    def set_mode(self, mode: str):
+        self.mode = mode or MODE_PRIORITY
+
     def set_enabled(self, on: bool):
         if on and not self.enabled:
             self.enabled = True
-            self._note('动态优化已开启（仅本次运行有效）')
+            self._note('后台进程处理器已开启（仅本次运行有效）')
         elif not on and self.enabled:
             self.shutdown()
 
@@ -125,6 +144,13 @@ class ProBalanceEngine:
         else:
             t.clear_ticks = 0
 
+        # 标准档：降级后仍持续高占用够久 → 直接结束，别一直拖着
+        if (self.mode == MODE_STANDARD
+                and now - t.since >= KILL_AFTER_SECS
+                and t.last_cpu >= BG_CPU_THRESHOLD):
+            self._kill(pid, t, info)
+            return
+
         if t.clear_ticks >= RESTORE_AFTER_SECS or now - t.since >= MAX_DOWNGRADE_SECS:
             self._restore(pid, t, now)
 
@@ -138,6 +164,17 @@ class ProBalanceEngine:
             pid = info.pid
             if pid in self.tracked or pid in self._blocked:
                 continue
+
+            # 强力档：内存或 CPU 超线的后台进程，连续满足若干秒直接结束
+            if self.mode == MODE_BOOST:
+                if self._boost_eligible(info, fg_pid):
+                    n = self._boost_obs.get(pid, 0) + 1
+                    self._boost_obs[pid] = n
+                    if n >= BOOST_SUSTAIN_SECS:
+                        self._kill_direct(info)
+                    continue
+                self._boost_obs.pop(pid, None)
+
             if not self._eligible(info, fg_pid):
                 self._observing.pop(pid, None)
                 continue
@@ -152,6 +189,55 @@ class ProBalanceEngine:
                     self._observing.pop(pid, None)
                 else:
                     self._observing.pop(pid, None)
+
+    def _boost_eligible(self, info, fg_pid: int) -> bool:
+        """强力档候选：无窗口、非保护、非前台、非自身、非高优先级。"""
+        if info.protected or info.restricted or info.has_window:
+            return False
+        if info.pid == fg_pid or info.pid == self.self_pid:
+            return False
+        if info.priority_class in (
+                priorities.HIGH_PRIORITY_CLASS,
+                priorities.REALTIME_PRIORITY_CLASS):
+            return False
+        if not info.exe or info.create_time <= 0:
+            return False
+        return (info.memory_mb >= BOOST_MEM_MB) or (info.cpu_percent >= BOOST_CPU_PERCENT)
+
+    def _kill(self, pid: int, t: _Tracked, info):
+        """结束已跟踪的后台进程，成功与否都移出跟踪表。"""
+        self.tracked.pop(pid, None)
+        self._observing.pop(pid, None)
+        self._boost_obs.pop(pid, None)
+        ok = self._do_terminate(info)
+        if ok:
+            self.killed += 1
+            self._note(f'已结束后台进程 {t.name}({pid})：持续占用过高')
+        else:
+            self._note(f'结束 {t.name}({pid}) 未成功，转为还原优先级')
+            self._restore(pid, t, time.monotonic())
+
+    def _kill_direct(self, info):
+        """强力档：未降级直接结束。"""
+        pid = info.pid
+        self._boost_obs.pop(pid, None)
+        self._observing.pop(pid, None)
+        ok = self._do_terminate(info)
+        if ok:
+            self.killed += 1
+            self.engaged = True
+            self._note(f'已结束后台进程 {info.name}({pid})：内存 {info.memory_mb:.0f}MB / CPU {info.cpu_percent:.0f}%')
+        else:
+            self._note(f'结束 {info.name}({pid}) 未成功（权限或已退出）')
+
+    def _do_terminate(self, info) -> bool:
+        try:
+            from . import terminator
+            r = terminator.terminate_one(info, self.self_pid)
+            return r.get('status') in ('ended', 'already_gone')
+        except Exception as exc:
+            self._note(f'结束进程异常：{exc}')
+            return False
 
     def _eligible(self, info, fg_pid: int) -> bool:
         if info.protected or info.restricted or info.has_window:
@@ -227,15 +313,21 @@ class ProBalanceEngine:
                 self._note(f'关闭时还原 PID {pid} 异常：{exc}')
         self.tracked.clear()
         self._observing.clear()
+        self._boost_obs.clear()
         self._blocked.clear()
         self.engaged = False
 
     # ------------------------------------------------------------------ 工具
     def status_text(self) -> str:
         if not self.enabled:
-            return '动态优化：未启用'
+            return '后台进程处理：未启用'
         active = sum(1 for t in self.tracked.values() if t.state == 'tracked')
-        return f'动态优化：已降低 {active} 个后台进程（关闭或退出会恢复）'
+        label = {
+            MODE_PRIORITY: '只降优先级',
+            MODE_STANDARD: '降优先级并自动结束',
+            MODE_BOOST: '强力清理',
+        }.get(self.mode, '')
+        return f'后台进程处理（{label}）：正在压 {active} 个，本次已结束 {self.killed} 个'
 
     def recent_notes(self, limit: int = 10) -> list[str]:
         return self._notes[-limit:]

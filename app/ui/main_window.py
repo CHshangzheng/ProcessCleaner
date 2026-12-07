@@ -788,10 +788,27 @@ class MainWindow(QMainWindow):
         cont_row.addStretch(1)
         root.addLayout(cont_row)
         pb_row = QHBoxLayout()
-        self.chk_probalance = QCheckBox('动态优化（实验性）：自动降低持续高占用后台进程的优先级；仅本次运行有效，关闭或退出会恢复，被强杀则不恢复。')
-        self.chk_probalance.setStyleSheet('color:#1f2a37;')
-        self.chk_probalance.toggled.connect(self.on_toggle_probalance)
-        pb_row.addWidget(self.chk_probalance)
+        pb_label = QLabel('后台进程处理器：')
+        pb_label.setStyleSheet('color:#1f2a37; font-weight:600;')
+        self.pb_mode = QComboBox()
+        self.pb_mode.addItems([
+            '关闭',
+            '只降优先级（最保守）',
+            '降优先级并自动结束（推荐）',
+            '强力清理（内存大的直接结束）',
+        ])
+        self.pb_mode.setToolTip(
+            '关闭：完全不处理。\n'
+            '只降优先级：把持续高占用的后台程序压到底层，不动它们。\n'
+            '降优先级并自动结束：压下去还继续抢资源的，45 秒后结束。\n'
+            '强力清理：后台程序内存超 350MB 或 CPU 持续超 25%，直接结束。')
+        self.pb_mode.currentIndexChanged.connect(self.on_pb_mode_changed)
+        pb_tip = QLabel('系统程序、正在用的窗口、白名单和游戏一律不动；仅本次运行有效。')
+        pb_tip.setStyleSheet('color:#6b7686; font-size:12px;')
+        pb_row.addWidget(pb_label)
+        pb_row.addWidget(self.pb_mode)
+        pb_row.addSpacing(10)
+        pb_row.addWidget(pb_tip)
         pb_row.addStretch(1)
         root.addLayout(pb_row)
         self.table = QTableWidget(0, len(HEADERS))
@@ -1695,21 +1712,31 @@ class MainWindow(QMainWindow):
         self._start_clean()
 
     
-    def on_toggle_probalance(self, checked):
-        if checked:
-            self._pb_engine.set_enabled(True)
-            self._pb_last_collect = 0.0
+    _PB_MODES = ('off', probalance.MODE_PRIORITY, probalance.MODE_STANDARD, probalance.MODE_BOOST)
+
+    def on_pb_mode_changed(self, idx):
+        try:
+            mode = self._PB_MODES[idx]
+        except Exception:
+            mode = 'off'
+        if mode == 'off':
+            if self._pb_timer:
+                self._pb_timer.stop()
+                self._pb_timer = None
+            self._pb_engine.set_enabled(False)   # shutdown 全量还原
+            self.status.setText('后台进程处理器：已关闭')
+            self._summarize()
+            return None
+        self._pb_engine.set_mode(mode)
+        self._pb_engine.set_enabled(True)
+        self._pb_last_collect = 0.0
+        if self._pb_timer is None:
             self._pb_timer = QTimer(self)
             self._pb_timer.setInterval(1000)
             self._pb_timer.timeout.connect(self._on_pb_tick)
             self._pb_timer.start()
-            self.status.setText('动态优化已开启：自动降低持续高占用的后台进程优先级。')
-            return None
-        if self._pb_timer:
-            self._pb_timer.stop()
-            self._pb_timer = None
-        self._pb_engine.set_enabled(False)  # shutdown 全量还原
-        self._summarize()
+        self.status.setText('后台进程处理器已开启：' + self.pb_mode.currentText())
+        return None
 
     
     def _on_pb_tick(self):
