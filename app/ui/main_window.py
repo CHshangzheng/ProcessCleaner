@@ -858,7 +858,15 @@ class MainWindow(QMainWindow):
 
     
     def _setup_ui(self):
-        self.setWindowTitle('后台进程处理器')
+        # 先认系统：标题上直接写清楚这台机器是什么版本、跑的是哪一档功能
+        try:
+            from .. import winver
+            sys_tag = winver.title_suffix()
+            self._sysinfo = winver.info()
+        except Exception:
+            sys_tag = ''
+            self._sysinfo = {'legacy': False, 'kernel_ok': True, 'full': ''}
+        self.setWindowTitle('后台进程处理器 — %s' % sys_tag if sys_tag else '后台进程处理器')
         # 窗口/任务栏图标：打包后从 _MEIPASS 读随包释放的 ico，源码运行读 app/icons
         try:
             import sys as _sys
@@ -1028,7 +1036,7 @@ class MainWindow(QMainWindow):
         self.mem_result.setStyleSheet('background:#eef3fb; color:#1f3a5f; padding:10px 12px; border-radius:8px;')
         self.mem_result.setVisible(False)
         root.addWidget(self.mem_result)
-        self.status = QLabel('就绪')
+        self.status = QLabel('就绪 · %s' % (self._sysinfo.get('full') or ''))
         self.status.setStyleSheet('color:#5a6675; padding:2px 4px;')
         root.addWidget(self.status)
         self._add_page(self._build_junk_page(), '垃圾清理')
@@ -2790,6 +2798,9 @@ class MainWindow(QMainWindow):
         prow1 = QHBoxLayout()
         self.pck_status = QLabel('状态：未检测')
         self.pck_status.setStyleSheet('color:#5a6675;')
+        if not self._sysinfo.get('kernel_ok', True):
+            self.pck_status.setText('状态：当前系统 %s 不支持内核驱动（需要 Win10/11）' % self._sysinfo.get('name', ''))
+            self.pck_status.setStyleSheet('color:#b25a00;')
         self.pck_refresh_btn = QPushButton('检测状态')
         self.pck_refresh_btn.clicked.connect(self.on_pck_status)
         self.pck_install_btn = QPushButton('安装 / 更新内核驱动')
