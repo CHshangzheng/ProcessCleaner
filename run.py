@@ -18,59 +18,57 @@ APP_NAME = '后台进程处理器'
 
 
 def _grow_from_point(win):
-    """主窗口从屏幕中心的一个小点长到正常大小。"""
+    """主窗口淡入出场。
+
+    以前这里做过「从 26px 小点拉伸到 1320 宽」的 geometry 动画，
+    实测会把 11 列的表格反复重排几十次，直接卡死；改成一次性就位 + 淡入，
+    「点向四周扩散」由开场动画那层光晕负责。
+    """
     scr = QApplication.primaryScreen()
     area = scr.availableGeometry() if scr else QRect(0, 0, 1280, 800)
     w = max(win.width(), 900)
     h = max(win.height(), 620)
     tgt = QRect(0, 0, w, h)
     tgt.moveCenter(area.center())
-    start = QRect(0, 0, 26, 26)
-    start.moveCenter(area.center())
 
     try:
-        win.setMinimumSize(QSize(0, 0))
-        win.setGeometry(start)
+        win.setMinimumSize(QSize(900, 620))
+        win.resize(w, h)
+        win.move(tgt.topLeft())
         win.setWindowOpacity(0.0)
         win.show()
     except Exception:
         win.show()
         return
 
-    anim = QPropertyAnimation(win, b'geometry', win)
-    anim.setDuration(400)
-    anim.setStartValue(QRect(start))
-    anim.setEndValue(QRect(tgt))
-    anim.setEasingCurve(QEasingCurve.OutCubic)
     fade = QPropertyAnimation(win, b'windowOpacity', win)
     fade.setDuration(320)
     fade.setStartValue(0.0)
     fade.setEndValue(1.0)
-    grp = QParallelAnimationGroup(win)
-    grp.addAnimation(anim)
-    grp.addAnimation(fade)
-
-    def _finish():
-        try:
-            win.setWindowOpacity(1.0)
-        except Exception:
-            pass
-
-    grp.finished.connect(_finish)
-    grp.start()
+    fade.setEasingCurve(QEasingCurve.OutCubic)
+    fade.start()
     # 防 GC
-    win._grow_grp = grp
-    win._grow_anim = anim
     win._grow_fade = fade
 
 
 def _run_intro(win):
     """播开场动画；任何异常都退回直接显示。"""
     try:
+        from PySide6.QtCore import QTimer
+    except Exception:
+        win.show()
+        return None
+
+    argv_l = [a.lower() for a in sys.argv]
+    if '--no-intro' in argv_l:
+        _grow_from_point(win)
+        return None
+
+    try:
         from app.ui.launch import LaunchSplash, load_char
         sp = LaunchSplash(load_char('char_doubao.png'))
     except Exception:
-        win.show()
+        _grow_from_point(win)
         return None
 
     state = {'grown': False}
@@ -94,6 +92,8 @@ def _run_intro(win):
     sp.burst.connect(_grow)
     sp.done.connect(_end)
     sp.start()
+    # 兜底：动画万一卡住，3.2 秒后强制把窗口放出来
+    QTimer.singleShot(3200, _grow)
     return sp
 
 

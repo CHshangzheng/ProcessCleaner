@@ -831,7 +831,12 @@ class MainWindow(QMainWindow):
         except Exception:
             pass
         self._setup_ui()
-        self.refresh()
+        # 先不扫盘：窗口和开机动画先出来，等窗口真正显示后再加载进程信息
+        self._loaded = False
+        try:
+            self.status.setText('正在准备…')
+        except Exception:
+            pass
         QTimer.singleShot(350, self._show_splash)
         QTimer.singleShot(1500, self._ensure_guard_timer)
 
@@ -1105,8 +1110,19 @@ class MainWindow(QMainWindow):
             QTimer.singleShot(0, self._enable_native_drop)
         if not getattr(self, '_auto_refreshed', False):
             self._auto_refreshed = True
-            QTimer.singleShot(1200, self.refresh)
+            QTimer.singleShot(900, self._first_load)
             return None
+
+    def _first_load(self):
+        """窗口已经露出来了，再开始读进程信息。"""
+        if getattr(self, '_loaded', False):
+            return None
+        self._loaded = True
+        try:
+            self.status.setText('正在读取进程…')
+        except Exception:
+            pass
+        self.refresh()
 
     
     def _enable_native_drop(self):
