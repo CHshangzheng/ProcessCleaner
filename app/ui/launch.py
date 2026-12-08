@@ -57,22 +57,41 @@ def load_char(name):
     return None
 
 
+def grab_desktop():
+    """把当前桌面整屏抓成一张图，当作动画层的底板。
+
+    有的机器（尤其是开着杀软/远程桌面/关闭 DWM 的）会把 WA_TranslucentBackground
+    的顶层窗口直接画成一块黑，动画等于被黑布盖住。用桌面截图当底，就不用赌透明合成。
+    """
+    try:
+        scr = QApplication.primaryScreen()
+        if scr is None:
+            return None
+        pm = scr.grabWindow(0)
+        if pm is None or pm.isNull():
+            return None
+        return pm
+    except Exception:
+        return None
+
+
 class LaunchSplash(QWidget):
     """全屏透明动画层。"""
 
     burst = Signal()      # 点炸开那一刻，主窗口该长出来了
     done = Signal()
 
-    TOTAL = 2100
+    TOTAL = 1900
 
     def __init__(self, pixmap=None, parent=None):
         super(LaunchSplash, self).__init__(parent)
         self.pm = pixmap
+        self._bg = None
         self._t = 0.0
         self._fired = False
         self._ended = False
         self.setWindowFlags(Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint | Qt.Tool)
-        self.setAttribute(Qt.WA_TranslucentBackground, True)
+        self.setAttribute(Qt.WA_OpaquePaintEvent, True)
         self.setAttribute(Qt.WA_TransparentForMouseEvents, True)
         self.setAttribute(Qt.WA_ShowWithoutActivating, True)
         scr = QApplication.primaryScreen()
@@ -95,7 +114,16 @@ class LaunchSplash(QWidget):
     # ---------------------------------------------------------------- 控制
 
     def start(self):
-        self.show()
+        self._bg = grab_desktop()
+        # 用 showFullScreen 而不是 show()：某些 DPI 缩放下 setGeometry 给的逻辑尺寸
+        # 铺不满整块屏，会在两侧留出没压暗的条，看着像遮罩破了个洞
+        try:
+            scr = QApplication.primaryScreen()
+            if scr is not None:
+                self.setGeometry(scr.geometry())
+        except Exception:
+            pass
+        self.showFullScreen()
         self.raise_()
         self.anim.start()
         self._guard.start(self.TOTAL + 800)
@@ -122,6 +150,13 @@ class LaunchSplash(QWidget):
             self._guard.stop()
         except Exception:
             pass
+        # 主窗口装配要一两秒，这期间事件循环被占住不会重绘，
+        # 所以先把最后那帧（暗底 + 正在启动）强行刷出去，别让人对着空桌面等
+        try:
+            self._t = 1.0
+            self.repaint()
+        except Exception:
+            pass
         try:
             self.done.emit()
         except Exception:
@@ -134,6 +169,12 @@ class LaunchSplash(QWidget):
         p = QPainter(self)
         p.setRenderHint(QPainter.Antialiasing, True)
         p.setRenderHint(QPainter.SmoothPixmapTransform, True)
+        # 底板：桌面截图 + 一层压暗，看起来像启动遮罩，而不是一块黑
+        if self._bg is not None and not self._bg.isNull():
+            p.drawPixmap(self.rect(), self._bg)
+            p.fillRect(self.rect(), QColor(6, 10, 18, 120))
+        else:
+            p.fillRect(self.rect(), QColor(10, 14, 22, 246))
         cx, cy = self.width() / 2.0, self.height() / 2.0
         t = self._t
 
@@ -178,7 +219,25 @@ class LaunchSplash(QWidget):
                 self._draw_shock(p, cx, cy, 9.0, k)
                 op = 1.0 - _clamp01(k * 1.5)
             self._draw_dot(p, cx, cy, r, op)
+        if t >= 0.995:
+            # 光散完之后主窗口还在后面装配，这一帧会一直挂着，得给点反馈
+            self._draw_loading(p, cx, cy)
         p.end()
+
+    def _draw_loading(self, p, cx, cy):
+        p.setPen(QColor(200, 214, 245, 210))
+        f = p.font()
+        f.setPointSize(13)
+        p.setFont(f)
+        txt = '正在启动…'
+        fm = p.fontMetrics()
+        tw = fm.horizontalAdvance(txt)
+        p.drawText(int(cx - tw / 2), int(cy + 34), txt)
+        for i in range(3):
+            p.setBrush(QColor(150, 185, 255, 90 + i * 50))
+            p.setPen(Qt.NoPen)
+            r = 3.0
+            p.drawEllipse(QRectF(cx - 18 + i * 18 - r, cy + 52 - r, r * 2, r * 2))
 
     def _draw_char(self, p, cx, cy, angle, scale, op, blur):
         if self.pm is None or op <= 0.01 or scale <= 0.01:

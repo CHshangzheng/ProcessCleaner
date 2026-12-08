@@ -51,53 +51,35 @@ def _grow_from_point(win):
     win._grow_fade = fade
 
 
-def _run_intro(win):
-    """播开场动画；任何异常都退回直接显示。"""
+def _single_instance():
+    """同一个程序只留一个实例。
+
+    双击后要是一时没反应，人会连着点好几下，起一堆进程互相遮挡、抢屏，最后就是"进不去"。
+    这里用命名互斥量挡住第二个，并把已有窗口叫到前面。
+    """
     try:
-        from PySide6.QtCore import QTimer
+        import ctypes
+        from ctypes import wintypes
+        k32 = ctypes.windll.kernel32
+        u32 = ctypes.windll.user32
+        k32.CreateMutexW.restype = wintypes.HANDLE
+        k32.CreateMutexW.argtypes = [wintypes.LPVOID, wintypes.BOOL, wintypes.LPCWSTR]
+        h = k32.CreateMutexW(None, False, 'Local\\CHStudio_BackendProcessor_1_4')
+        if k32.GetLastError() == 183:  # ERROR_ALREADY_EXISTS
+            hwnd = u32.FindWindowW(None, APP_NAME)
+            if hwnd:
+                u32.ShowWindow(hwnd, 9)      # SW_RESTORE
+                u32.SetForegroundWindow(hwnd)
+            return False
+        return True
     except Exception:
-        win.show()
-        return None
-
-    argv_l = [a.lower() for a in sys.argv]
-    if '--no-intro' in argv_l:
-        _grow_from_point(win)
-        return None
-
-    try:
-        from app.ui.launch import LaunchSplash, load_char
-        sp = LaunchSplash(load_char('char_doubao.png'))
-    except Exception:
-        _grow_from_point(win)
-        return None
-
-    state = {'grown': False}
-
-    def _grow():
-        if state['grown']:
-            return
-        state['grown'] = True
-        _grow_from_point(win)
-
-    def _end():
-        if not state['grown']:
-            _grow()
-        try:
-            win.raise_()
-            win.activateWindow()
-            win.setWindowOpacity(1.0)
-        except Exception:
-            pass
-
-    sp.burst.connect(_grow)
-    sp.done.connect(_end)
-    sp.start()
-    # 兜底：动画万一卡住，3.2 秒后强制把窗口放出来
-    QTimer.singleShot(3200, _grow)
-    return sp
+        return True
 
 
 def main():
+    if not _single_instance():
+        sys.exit(0)
+
     # 让任务栏/开始菜单把本程序识别为独立应用（用 exe 内嵌图标，而不是 python 默认图标）
     try:
         import ctypes
@@ -119,17 +101,78 @@ def main():
     app = QApplication(sys.argv)
     app.setApplicationName(APP_NAME)
     app.setApplicationDisplayName(APP_NAME)
-    win = MainWindow()
-    _run_intro(win)
 
-    # 提权重启后的自动续跑：--pck-install / --pck-uninstall（大小写不敏感）
     argv_l = [a.lower() for a in sys.argv]
+    no_intro = ('--no-intro' in argv_l
+                or '--pck-install' in argv_l
+                or '--pck-uninstall' in argv_l)
+
+    holder = {'win': None, 'sp': None, 'shown': False}
+
+    def build():
+        w = holder['win']
+        if w is None:
+            w = MainWindow()
+            holder['win'] = w
+        return w
+
+    def show_now():
+        w = build()
+        if not holder['shown']:
+            holder['shown'] = True
+            _grow_from_point(w)
+        try:
+            w.raise_()
+            w.activateWindow()
+        except Exception:
+            pass
+        return w
+
+    def close_splash():
+        sp = holder.get('sp')
+        if sp is not None:
+            try:
+                sp.close()
+            except Exception:
+                pass
+
+    def on_intro_done():
+        if holder.get('intro_done'):
+            return
+        holder['intro_done'] = True
+        show_now()
+        # 让窗口在遮罩底下淡入，再撤遮罩，避免闪一下桌面
+        try:
+            from PySide6.QtCore import QTimer
+            QTimer.singleShot(240, close_splash)
+        except Exception:
+            close_splash()
+
+    def run_intro():
+        try:
+            from app.ui.launch import LaunchSplash, load_char
+            from PySide6.QtCore import QTimer
+            sp = LaunchSplash(load_char('char_doubao.png'))
+            holder['sp'] = sp
+            sp.done.connect(on_intro_done)
+            sp.start()
+            # 兜底：动画卡住就强制往下走
+            QTimer.singleShot(int(sp.TOTAL) + 1500, on_intro_done)
+        except Exception:
+            show_now()
+
+    if no_intro:
+        show_now()
+    else:
+        # 关键顺序：动画先播完，再构造主窗口。以前是先构造再拿动画盖住，等于假启动。
+        run_intro()
+
     if '--pck-install' in argv_l or '--pck-uninstall' in argv_l:
         from PySide6.QtCore import QTimer
         if '--pck-install' in argv_l:
-            QTimer.singleShot(2600, win.on_pck_install)
+            QTimer.singleShot(2600, lambda: build().on_pck_install())
         else:
-            QTimer.singleShot(2600, win.on_pck_uninstall)
+            QTimer.singleShot(2600, lambda: build().on_pck_uninstall())
 
     sys.exit(app.exec())
 
