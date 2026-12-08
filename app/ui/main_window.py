@@ -18,8 +18,8 @@ import queue
 import threading
 import urllib.request
 import psutil
-from PySide6.QtCore import Qt, QObject, QThread, QTimer, Signal, QEvent, QPointF, QPropertyAnimation, QEasingCurve
-from PySide6.QtGui import QColor, QIcon, QPalette
+from PySide6.QtCore import Qt, QObject, QThread, QTimer, Signal, QEvent, QPoint, QPointF, QSize, QPropertyAnimation, QEasingCurve
+from PySide6.QtGui import QColor, QIcon, QPalette, QPixmap
 from PySide6.QtWidgets import QCheckBox, QComboBox, QFileDialog, QFrame, QGraphicsDropShadowEffect, QGridLayout, QGroupBox, QHBoxLayout, QHeaderView, QLabel, QLineEdit, QMainWindow, QMessageBox, QPushButton, QScrollArea, QTabWidget, QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget
 from .. import collector, droptarget, drivers, elevate, junk_cleaner, kernel, memory_cleaner, netguard, patrol, probalance, priorities, risk, service_audit, services, terminator, uninstaller
 from .drop_cards import DropCard, dir_size, human_size
@@ -567,6 +567,118 @@ class _Bouncer(QObject):
             pass
 
 
+_DECO_CACHE = {}
+
+
+def _char_pixmap(name, size=220):
+    """读 app/assets 下的小角色图，带缓存。打包后从 _MEIPASS 找。"""
+    pm = _DECO_CACHE.get(name)
+    if pm is not None:
+        return pm
+    try:
+        import sys as _sys
+        if getattr(_sys, 'frozen', False):
+            p = os.path.join(_sys._MEIPASS, 'app', 'assets', name)
+        else:
+            p = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+                             'assets', name)
+        if not os.path.isfile(p):
+            return None
+        raw = QPixmap(p)
+        if raw.isNull():
+            return None
+        pm = raw.scaled(size, size, Qt.KeepAspectRatio, Qt.SmoothTransformation)
+        _DECO_CACHE[name] = pm
+        return pm
+    except Exception:
+        return None
+
+
+class _DecoLayer(QWidget):
+    """铺在页面上的透明装饰层：右下角（或左下角）摆一个小角色，跟着页面尺寸走。"""
+
+    def __init__(self, parent, items, box=104, margin=16, alpha=1.0):
+        super(_DecoLayer, self).__init__(parent)
+        self.setAttribute(Qt.WA_TransparentForMouseEvents, True)
+        self.setStyleSheet('background:transparent;')
+        self._box = int(box)
+        self._margin = int(margin)
+        self.labels = []
+        for pm, side in items:
+            lab = QLabel(self)
+            lab.setPixmap(pm)
+            lab.setScaledContents(True)
+            lab.setAttribute(Qt.WA_TransparentForMouseEvents, True)
+            lab.setStyleSheet('background:transparent;')
+            lab.setProperty('deco_side', side)
+            lab.setToolTip('')
+            try:
+                lab.setWindowOpacity(alpha)
+            except Exception:
+                pass
+            lab.show()
+            self.labels.append(lab)
+        self.resize(parent.size())
+        self._layout_labels()
+
+    def _layout_labels(self):
+        s = self._box
+        for lab in self.labels:
+            try:
+                lab.setFixedSize(s, s)
+                if lab.property('deco_side') == 'left':
+                    lab.move(self._margin, self.height() - s - self._margin)
+                else:
+                    lab.move(self.width() - s - self._margin,
+                             self.height() - s - self._margin)
+                lab.raise_()
+            except Exception:
+                pass
+
+    def resizeEvent(self, e):
+        super(_DecoLayer, self).resizeEvent(e)
+        self._layout_labels()
+
+
+class _PageShell(QWidget):
+    """页签外壳：切页时内层页面从下往上「顶」出来，带回弹。
+
+    动的是内层位置，不碰 QTabWidget 自己的布局，所以不会互相打架。
+    """
+
+    def __init__(self, inner, parent=None):
+        super(_PageShell, self).__init__(parent)
+        self.inner = inner
+        inner.setParent(self)
+        self._anim_pos = None
+
+    def resizeEvent(self, e):
+        super(_PageShell, self).resizeEvent(e)
+        try:
+            self.inner.setGeometry(0, 0, self.width(), self.height())
+        except Exception:
+            pass
+
+    def play_enter(self):
+        """从底部上滑 + 轻微过冲。"""
+        try:
+            h = max(self.height(), 120)
+            start_y = int(h * 0.05) + 16
+            a = QPropertyAnimation(self.inner, b'pos', self)
+            a.setDuration(300)
+            a.setStartValue(QPoint(0, start_y))
+            a.setEndValue(QPoint(0, 0))
+            a.setEasingCurve(QEasingCurve.OutBack)
+            self.inner.move(0, start_y)
+            a.start()
+            self._anim_pos = a
+        except Exception:
+            try:
+                self.inner.setGeometry(0, 0, self.width(), self.height())
+            except Exception:
+                pass
+
+
 class _UpdateWorker(QThread):
     """后台下载最新 exe，校验后回传结果，不卡界面。"""
     done = Signal(dict)
@@ -800,7 +912,7 @@ class MainWindow(QMainWindow):
         self.tabs = QTabWidget()
         outer.addWidget(self.tabs, 1)
         self.tab_process = QWidget()
-        self.tabs.addTab(self.tab_process, '后台进程')
+        self._add_page(self.tab_process, '后台进程')
         root = QVBoxLayout(self.tab_process)
         root.setContentsMargins(2, 6, 2, 2)
         root.setSpacing(10)
@@ -914,13 +1026,13 @@ class MainWindow(QMainWindow):
         self.status = QLabel('就绪')
         self.status.setStyleSheet('color:#5a6675; padding:2px 4px;')
         root.addWidget(self.status)
-        self.tabs.addTab(self._build_junk_page(), '垃圾清理')
-        self.tabs.addTab(self._build_uninstall_page(), '软件卸载')
-        self.tabs.addTab(self._build_file_page(), '文件删除')
-        self.tabs.addTab(self._build_patrol_page(), '防护巡检')
-        self.tabs.addTab(self._build_netguard_page(), '下载防护')
-        self.tabs.addTab(self._build_driver_page(), '内核/驱动')
-        self.tabs.addTab(self._build_audit_page(), '提权审计')
+        self._add_page(self._build_junk_page(), '垃圾清理')
+        self._add_page(self._build_uninstall_page(), '软件卸载')
+        self._add_page(self._build_file_page(), '文件删除')
+        self._add_page(self._build_patrol_page(), '防护巡检')
+        self._add_page(self._build_netguard_page(), '下载防护')
+        self._add_page(self._build_driver_page(), '内核/驱动')
+        self._add_page(self._build_audit_page(), '提权审计')
         self.tabs.currentChanged.connect(self._on_tab_changed)
         # 五张表都支持双击打开所在目录
         self.table.itemDoubleClicked.connect(self._dbl_process)
@@ -931,6 +1043,51 @@ class MainWindow(QMainWindow):
         self.ua_table.itemDoubleClicked.connect(self._dbl_app)
         QTimer.singleShot(200, self._auto_load_apps)
         self._install_bounce()
+
+    # ------------------------------------------------------------ 页签外壳
+
+    def _add_page(self, page, title):
+        """给页签套一层动画外壳，并在页面角落摆上角色。"""
+        shell = _PageShell(page)
+        self.tabs.addTab(shell, title)
+        try:
+            self._decorate_page(page, title)
+        except Exception:
+            pass
+        return shell
+
+    def _decorate_page(self, page, title):
+        """右下角小角色：文件删除页左边豆包、右边 DeepSeek 小鲸鱼；其余页只放豆包。"""
+        if title == '文件删除':
+            items = []
+            pm_d = _char_pixmap('char_doubao.png')
+            pm_w = _char_pixmap('char_whale.png')
+            if pm_d is not None:
+                items.append((pm_d, 'left'))
+            if pm_w is not None:
+                items.append((pm_w, 'right'))
+        else:
+            pm = _char_pixmap('char_doubao.png')
+            items = [(pm, 'right')] if pm is not None else []
+        if not items:
+            return
+        layer = _DecoLayer(page, items)
+        page._deco_layer = layer
+        page.installEventFilter(self)
+        layer.show()
+        layer.raise_()
+        layer.resize(page.size())
+
+    def eventFilter(self, obj, ev):
+        if ev.type() == QEvent.Resize:
+            layer = getattr(obj, '_deco_layer', None)
+            if layer is not None:
+                try:
+                    layer.resize(obj.size())
+                    layer.raise_()
+                except Exception:
+                    pass
+        return QMainWindow.eventFilter(self, obj, ev)
 
     def _install_bounce(self):
         """给所有按钮装上悬浮回弹效果。"""
@@ -1155,6 +1312,12 @@ class MainWindow(QMainWindow):
 
     def _on_tab_changed(self, index):
         '''切页签时按需自动刷新：软件卸载没数据就读一次，回到进程页就重扫。'''
+        try:
+            w = self.tabs.widget(index)
+            if hasattr(w, 'play_enter'):
+                w.play_enter()
+        except Exception:
+            pass
         label = self.tabs.tabText(index)
         if label == '软件卸载':
             if not getattr(self, '_apps', None):

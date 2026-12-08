@@ -27,12 +27,26 @@ def _match_user_whitelist(name, whitelist):
     return False
 
 
+def _self_stems():
+    '''本工具自己的进程名（打包后的 exe 名一起算上，改名也不会误杀自己）。'''
+    import os as _os
+    import sys as _sys
+    names = {'processcleaner', '后台进程处理器'}
+    try:
+        names.add(_os.path.splitext(_os.path.basename(_sys.executable))[0].lower())
+    except Exception:
+        pass
+    return names
+
+
 def is_protected(name, image_path=None, protect_rules=(), user_whitelist=()):
     '''返回 (protected: bool, reason: str)。
 
-    依次检查：系统关键进程 → 用户白名单 → 规则托管名单；
+    依次检查：本工具自身 → 系统关键进程 → 用户白名单 → 规则托管名单；
     任一层命中即返回 True 并给出原因，全未命中返回 (False, '')。
     '''
+    if matcher.stem_of(name).lower() in _self_stems():
+        return True, '本工具自身'
     if matcher.stem_of(name) in system_protected_stems():
         return True, '系统关键进程'
     if _match_user_whitelist(name, user_whitelist):
