@@ -19,16 +19,15 @@ _TICK = 30  # ms，约 33 帧，够顺滑也不吃 CPU
 # 色相沿窗口对角铺满一圈：粉红 → 红 → 橙 → 黄 → 绿 → 青 → 蓝 → 紫
 _HUES = [
     (0.00, 344, 0),
-    (0.05, 352, 84),
-    (0.14, 4, 128),
-    (0.26, 30, 150),
-    (0.38, 60, 158),
-    (0.50, 100, 158),
-    (0.62, 150, 156),
-    (0.74, 192, 148),
-    (0.85, 224, 136),
-    (0.93, 262, 112),
-    (0.98, 292, 64),
+    (0.06, 350, 150),
+    (0.16, 6, 196),
+    (0.28, 30, 206),
+    (0.40, 60, 210),
+    (0.52, 100, 210),
+    (0.64, 150, 208),
+    (0.76, 192, 204),
+    (0.86, 224, 196),
+    (0.94, 262, 168),
     (1.00, 300, 0),
 ]
 
@@ -114,16 +113,17 @@ class RainbowCurtain(QWidget):
             g1.setColorAt(pos, c)
         ip.fillRect(0, 0, w, h, g1)
 
-        # 2) 移动遮罩：一条斜带从左上外走到右下外，边缘柔化
-        #    用 DestinationIn 只保留遮罩范围内的彩虹
+        # 2) 移动遮罩：一条窄斜带从左上外走到右下外，边缘柔化
+        #    用 DestinationIn 只保留遮罩范围内的彩虹；带宽约对角线的 1/3，
+        #    其余区域全透明，绝不整片盖住界面。
         ip.setCompositionMode(QPainter.CompositionMode_DestinationIn)
-        center = (-0.62 + u * 2.24) * diag
-        half = diag * 0.46
+        center = (-0.22 + u * 1.44) * diag
+        half = diag * 0.17
         g2 = QLinearGradient(ux * (center - half), uy * (center - half),
                              ux * (center + half), uy * (center + half))
         g2.setColorAt(0.00, QColor(0, 0, 0, 0))
-        g2.setColorAt(0.30, QColor(0, 0, 0, 255))
-        g2.setColorAt(0.70, QColor(0, 0, 0, 255))
+        g2.setColorAt(0.38, QColor(0, 0, 0, 255))
+        g2.setColorAt(0.62, QColor(0, 0, 0, 255))
         g2.setColorAt(1.00, QColor(0, 0, 0, 0))
         ip.fillRect(0, 0, w, h, g2)
         ip.end()

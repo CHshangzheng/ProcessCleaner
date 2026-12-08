@@ -1723,7 +1723,8 @@ class MainWindow(QMainWindow):
         close = sum(( i.verdict == risk.VERDICT_CLOSE for i in self.infos ))
         check = sum(( i.verdict == risk.VERDICT_CHECK for i in self.infos ))
         keep = sum(( i.verdict == risk.VERDICT_KEEP for i in self.infos ))
-        self.status.setText(f'''共 {n} 个进程：可考虑关 {close}，先核对 {check}，别关 {keep}。''')
+        tail = '（当前没有可关的，先列出全部给你看）' if getattr(self, '_fallback', False) else ''
+        self.status.setText(f'''共 {n} 个进程：可考虑关 {close}，先核对 {check}，别关 {keep}。{tail}''')
 
     
     def _filtered(self):
@@ -1747,6 +1748,11 @@ class MainWindow(QMainWindow):
     
     def render(self):
         rows = self._filtered()
+        self._fallback = False
+        if not rows and self.infos:
+            # 过滤后一条都没有：别让表格空着，退回显示全部，状态栏说明
+            rows = sorted(self.infos, key = (lambda i: (risk.VERDICT_ORDER[i.verdict], -(i.cpu_percent))))
+            self._fallback = True
         self._visible = rows
         self.table.setRowCount(0)
         for info in rows:
