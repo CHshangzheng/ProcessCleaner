@@ -34,14 +34,16 @@ _HUES = [
 
 
 class RainbowCurtain(QWidget):
-    """彩虹掠影，一次扫过整窗后自毁。"""
+    """彩虹掠影。loop=True 时一直循环：扫一轮 → 停一会儿 → 再扫。"""
 
-    def __init__(self, parent, duration_ms=3600):
+    def __init__(self, parent, duration_ms=3600, loop=False, gap_ms=0):
         super(RainbowCurtain, self).__init__(parent)
         self.setAttribute(Qt.WA_TransparentForMouseEvents)
         self.setAttribute(Qt.WA_NoSystemBackground)
         self.setGeometry(parent.rect())
         self._dur = max(int(duration_ms), 800)
+        self._gap = max(int(gap_ms), 0)
+        self._loop = bool(loop)
         self._elapsed = 0
         self._buf = None
         self._buf_size = None
@@ -52,10 +54,28 @@ class RainbowCurtain(QWidget):
 
     def _tick(self):
         self._elapsed += _TICK
-        if self._elapsed >= self._dur:
-            self._timer.stop()
-            self.deleteLater()
+        parent = self.parentWidget()
+        if parent is not None and self.size() != parent.size():
+            self.setGeometry(parent.rect())
+            self._buf = None
+
+        if not self._loop:
+            if self._elapsed >= self._dur:
+                self._timer.stop()
+                self.deleteLater()
+                return
+            self.update()
             return
+
+        cycle = self._dur + self._gap
+        phase = self._elapsed % cycle
+        if phase >= self._dur:
+            if self.isVisible():
+                self.hide()
+            return
+        if not self.isVisible():
+            self.show()
+            self.raise_()
         self.update()
 
     def _ensure_buf(self, w, h):
@@ -66,7 +86,11 @@ class RainbowCurtain(QWidget):
     def paintEvent(self, e):
         w = max(self.width(), 1)
         h = max(self.height(), 1)
-        t = min(1.0, self._elapsed / float(self._dur))
+        if self._loop:
+            phase = self._elapsed % (self._dur + self._gap)
+            t = min(1.0, phase / float(self._dur))
+        else:
+            t = min(1.0, self._elapsed / float(self._dur))
 
         # 缓入缓出，末段收慢，像自然滑落
         u = t * t * (3.0 - 2.0 * t)
@@ -108,8 +132,22 @@ class RainbowCurtain(QWidget):
         p.drawImage(0, 0, img)
 
 
-def play_rainbow(parent, duration_ms=3600):
-    layer = RainbowCurtain(parent, duration_ms)
+def play_rainbow(parent, duration_ms=3600, loop=True, gap_ms=2200):
+    """默认常驻循环：扫一轮 3.6 秒，停 2.2 秒，再来一轮。
+
+    之前是一次性扫完就 deleteLater，所以只在启动那一瞬间看得到。
+    """
+    old = getattr(parent, '_rainbow_layer', None)
+    if old is not None:
+        try:
+            old.deleteLater()
+        except Exception:
+            pass
+    layer = RainbowCurtain(parent, duration_ms, loop=loop, gap_ms=gap_ms)
     layer.show()
     layer.raise_()
+    try:
+        parent._rainbow_layer = layer
+    except Exception:
+        pass
     return layer
