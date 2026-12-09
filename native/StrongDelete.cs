@@ -573,7 +573,30 @@ namespace BackendProcessor
             new byte[]{0xDB,0x6D,0xB6}
         };
 
-        // 覆写内容（3/7 遍交替，或 35 遍 Gutmann），失败不影响后续强删
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        static extern bool GetDiskFreeSpaceW(string root, out uint spc, out uint bps, out uint free, out uint total);
+
+        static int ClusterSize(string path)
+        {
+            try
+            {
+                string root = Path.GetPathRoot(path);
+                if (string.IsNullOrEmpty(root) || root.StartsWith(@"\\")) return 4096;
+                uint spc, bps, free, total;
+                if (GetDiskFreeSpaceW(root, out spc, out bps, out free, out total) && spc > 0 && bps > 0)
+                {
+                    long c = (long)spc * bps;
+                    if (c >= 512 && c <= 1024 * 1024) return (int)c;
+                }
+            }
+            catch { }
+            return 4096;
+        }
+
+        // 覆写内容：与文件工具 wipe_file 对齐——
+        //   0xFF / 0x55 / 0xAA / 随机 四模式交替，末轮全 0 并补满簇尾空隙，读回校验，最后截断
+        // 传 35 则改走 Gutmann 军规序列（27 种固定模式 + 8 遍随机）。
+        // 任何失败都不影响后续夺权强删。
         public static void WipeContent(string path, int passes, StringBuilder log)
         {
             long len;
@@ -582,59 +605,98 @@ namespace BackendProcessor
             try { ClearAttributes(path); } catch { }
 
             bool gutmann = passes >= 35;
-            int total = gutmann ? 35 : passes;
+            int total = gutmann ? 35 : Math.Max(3, passes);
+            bool needVerify = !gutmann;
 
             try
             {
                 byte[] buf = new byte[128 * 1024];
                 Random rnd = new Random();
+                int cluster = ClusterSize(path);
+                int slack = (len % cluster == 0) ? 0 : (int)(cluster - len % cluster);
+
                 // 注意：.NET Framework 的 FileStream 不认 \\?\ 前缀，这里必须用普通路径
-                // 1MB 缓冲减少系统调用次数
-                using (FileStream fs = new FileStream(path, FileMode.Open, FileAccess.Write, FileShare.None, 1 << 20))
+                using (FileStream fs = new FileStream(path, FileMode.Open, FileAccess.ReadWrite, FileShare.None, 1 << 20))
                 {
                     for (int pass = 0; pass < total; pass++)
                     {
-                        fs.Seek(0, SeekOrigin.Begin);
+                        bool isLast = (pass == total - 1);
+                        int patByte = -1;          // -1 表示随机
+                        byte[] patArr = null;       // Gutmann 多字节模式
 
-                        byte[] pat = null;
-                        bool zeroPass = false;
                         if (gutmann)
                         {
-                            // Gutmann：第 1-4 遍随机，第 5-31 遍走 27 种模式，第 32-35 遍随机
-                            if (pass >= 4 && pass < 4 + GUTMANN.Length) pat = GUTMANN[pass - 4];
+                            // 第 1-4 遍随机，第 5-31 遍走 27 种模式，第 32-35 遍随机
+                            if (pass >= 4 && pass < 4 + GUTMANN.Length) patArr = GUTMANN[pass - 4];
+                        }
+                        else if (isLast)
+                        {
+                            patByte = 0x00;
                         }
                         else
                         {
-                            zeroPass = (pass % 2 == 1);   // 奇数遍：全 0x00
+                            int m = pass % 4;
+                            if (m == 0) patByte = 0xFF;
+                            else if (m == 1) patByte = 0x55;
+                            else if (m == 2) patByte = 0xAA;
                         }
 
-                        if (pat != null)
+                        if (patArr != null)
                         {
-                            for (int i = 0; i < buf.Length; i++) buf[i] = pat[i % pat.Length];
+                            for (int i = 0; i < buf.Length; i++) buf[i] = patArr[i % patArr.Length];
                         }
-                        else if (zeroPass && AsmCore.Available)
+                        else if (patByte >= 0)
                         {
                             // 汇编 rep stosb 一次填满整块缓冲，整遍复用，不用逐块重填
-                            AsmCore.Fill(buf, 0, buf.Length, 0x00);
+                            if (AsmCore.Available) AsmCore.Fill(buf, 0, buf.Length, (byte)patByte);
+                            else for (int i = 0; i < buf.Length; i++) buf[i] = (byte)patByte;
                         }
 
+                        fs.Seek(0, SeekOrigin.Begin);
                         long left = len;
                         while (left > 0)
                         {
                             int n = left > buf.Length ? buf.Length : (int)left;
-                            if (pat == null)
-                            {
-                                if (zeroPass)
-                                {
-                                    if (!AsmCore.Available) AsmCore.Fill(buf, 0, n, 0x00);
-                                }
-                                else rnd.NextBytes(buf);
-                            }
+                            if (patByte < 0 && patArr == null) rnd.NextBytes(buf);
                             fs.Write(buf, 0, n);
                             left -= n;
                         }
+
+                        // 末轮补满簇尾空隙（文件工具同款，防止簇尾残留）
+                        if (!gutmann && isLast && slack > 0)
+                        {
+                            Array.Clear(buf, 0, buf.Length);
+                            fs.Seek(len, SeekOrigin.Begin);
+                            int s = slack;
+                            while (s > 0) { int n = s > buf.Length ? buf.Length : s; fs.Write(buf, 0, n); s -= n; }
+                        }
                         fs.Flush();
                     }
+
+                    // 读回校验：末轮应全为 0（SSD 重映射导致不符属正常，只记录不中断）
+                    if (needVerify)
+                    {
+                        bool verified = true;
+                        byte[] chk = new byte[128 * 1024];
+                        long off = 0;
+                        while (off < len)
+                        {
+                            int n = len - off > chk.Length ? chk.Length : (int)(len - off);
+                            fs.Seek(off, SeekOrigin.Begin);
+                            int got = fs.Read(chk, 0, n);
+                            if (got != n) { verified = false; break; }
+                            for (int i = 0; i < n; i++) if (chk[i] != 0) { verified = false; break; }
+                            if (!verified) break;
+                            off += n;
+                        }
+                        if (!verified && log != null)
+                            log.AppendLine("  覆写校验未通过（SSD 重映射属正常，不影响删除）");
+                    }
+
+                    // 截断为 0 字节，与文件工具一致
+                    fs.Seek(0, SeekOrigin.Begin);
+                    fs.SetLength(0);
+                    fs.Flush();
                 }
             }
             catch (Exception ex)

@@ -1007,13 +1007,13 @@ namespace BackendProcessor
             _shredPasses.SetBounds(372, 248, 122, 28);
             _shredPasses.BackColor = T.PanelAlt;
             _shredPasses.ForeColor = T.Text;
-            _shredPasses.FlatStyle = FlatStyle.Flat;
+            _shredPasses.SetBounds(372, 246, 200, 28);
             _shredPasses.Items.AddRange(new object[] { "覆写 3 遍", "覆写 7 遍（更彻底）", "Gutmann 35 遍（深度）" });
             _shredPasses.SelectedIndex = 0;
             pg.Controls.Add(_shredPasses);
 
             _shredHint = new Label();
-            _shredHint.SetBounds(506, 254, 560, 20);
+            _shredHint.SetBounds(584, 254, 480, 20);
             _shredHint.ForeColor = T.Sub;
             _shredHint.Text = "待处理 0 项";
             pg.Controls.Add(_shredHint);
