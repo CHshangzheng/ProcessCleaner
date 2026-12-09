@@ -1008,7 +1008,7 @@ namespace BackendProcessor
             _shredPasses.BackColor = T.PanelAlt;
             _shredPasses.ForeColor = T.Text;
             _shredPasses.FlatStyle = FlatStyle.Flat;
-            _shredPasses.Items.AddRange(new object[] { "覆写 3 遍", "覆写 7 遍（更彻底）" });
+            _shredPasses.Items.AddRange(new object[] { "覆写 3 遍", "覆写 7 遍（更彻底）", "Gutmann 35 遍（深度）" });
             _shredPasses.SelectedIndex = 0;
             pg.Controls.Add(_shredPasses);
 
@@ -1062,9 +1062,9 @@ namespace BackendProcessor
             pg.Controls.Add(recheck);
 
             Label asmLine = new Label();
-            asmLine.SetBounds(20, 274, 1044, 36);
+            asmLine.SetBounds(20, 274, 1044, 58);
             asmLine.ForeColor = Color.FromArgb(120, 200, 170);
-            asmLine.Text = AsmCore.Describe() + "\r\n内嵌机器码直调：rep stosb 批量填充、rdtscp 读硬件周期、cpuid 探测指令集";
+            asmLine.Text = AsmCore.Describe() + "\r\n" + DirectKill.Describe() + "\r\n内嵌机器码直调：rep stosb 批量填充、rdtscp 读硬件周期、cpuid 探测指令集";
             pg.Controls.Add(asmLine);
 
             Label tip = new Label();
@@ -1308,6 +1308,11 @@ namespace BackendProcessor
             tree.Click += delegate { KillTree(p); };
             m.Items.Add(tree);
 
+
+            ToolStripMenuItem dk = new ToolStripMenuItem(DirectKill.Available ? "强力结束（Direct Syscall 绕过挂钩）" : "强力结束（不可用：" + DirectKill.Why + "）");
+            dk.Enabled = DirectKill.Available;
+            dk.Click += delegate { DirectKillProc(p); };
+            m.Items.Add(dk);
             m.Items.Add(new ToolStripSeparator());
 
             ToolStripMenuItem sus = new ToolStripMenuItem("挂起进程（冻结，不杀）");
@@ -1349,6 +1354,17 @@ namespace BackendProcessor
 
             m.Show(_list, e.Location);
         }
+
+        void DirectKillProc(ProcInfo p)
+        {
+            if (MessageBox.Show("用 Direct Syscall 直接结束 " + p.Name + "（PID " + p.Pid + "）？\r\n\r\n这条路从磁盘 ntdll 取系统调用号，绕开杀软在内存里的挂钩。",
+                "强力结束", MessageBoxButtons.YesNo, MessageBoxIcon.Warning) != DialogResult.Yes) return;
+            string msg;
+            bool ok = DirectKill.Kill((uint)p.Pid, out msg);
+            MessageBox.Show(msg, "强力结束", MessageBoxButtons.OK, ok ? MessageBoxIcon.Information : MessageBoxIcon.Warning);
+            if (ok) RefreshProcs();
+        }
+
 
         void KillOne(ProcInfo p)
         {
@@ -1568,11 +1584,13 @@ namespace BackendProcessor
         void RunShred()
         {
             if (_shred.Count == 0) return;
-            int passes = (_shredPasses != null && _shredPasses.SelectedIndex == 1) ? 7 : 3;
-            string tip = "开始粉碎 " + _shred.Count + " 项？\r\n\r\n用 " + passes +
-                         " 遍覆写（随机 + 补零交替）后再删除，普通恢复软件找不回来。";
+            int passes = 3;
+            if (_shredPasses != null && _shredPasses.SelectedIndex == 1) passes = 7;
+            if (_shredPasses != null && _shredPasses.SelectedIndex == 2) passes = 35;
+            string modeTxt = passes >= 35 ? "Gutmann 35 遍（27 种固定模式 + 8 遍随机，军规级）" : passes + " 遍覆写（随机 + 补零交替）";
+            string tip = "开始粉碎 " + _shred.Count + " 项？\r\n\r\n用 " + modeTxt + " 后再删除。";
+            if (passes >= 35) tip += "\r\n\r\n注意：35 遍意味着每个文件写 35 次，大文件会很慢，硬盘也有磨损，平时选 3 遍就够。";
             if (MessageBox.Show(tip, "确认粉碎", MessageBoxButtons.YesNo, MessageBoxIcon.Warning) != DialogResult.Yes) return;
-
             List<string> items = new List<string>(_shred);
             StringBuilder log = new StringBuilder();
             Shredder.Cancel = false;

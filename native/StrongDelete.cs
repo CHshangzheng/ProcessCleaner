@@ -559,13 +559,31 @@ namespace BackendProcessor
             catch { return null; }
         }
 
-        // 覆写内容（保留原 3/7 遍语义），失败不影响后续强删
+        // Gutmann 35 遍覆写的 27 种固定模式（其余 8 遍随机）
+        static readonly byte[][] GUTMANN = {
+            new byte[]{0x55,0x55,0x55}, new byte[]{0xAA,0xAA,0xAA},
+            new byte[]{0x92,0x49,0x24}, new byte[]{0x49,0x24,0x92}, new byte[]{0x24,0x92,0x49},
+            new byte[]{0x00,0x00,0x00}, new byte[]{0x11,0x11,0x11}, new byte[]{0x22,0x22,0x22},
+            new byte[]{0x33,0x33,0x33}, new byte[]{0x44,0x44,0x44}, new byte[]{0x55,0x55,0x55},
+            new byte[]{0x66,0x66,0x66}, new byte[]{0x77,0x77,0x77}, new byte[]{0x88,0x88,0x88},
+            new byte[]{0x99,0x99,0x99}, new byte[]{0xAA,0xAA,0xAA}, new byte[]{0xBB,0xBB,0xBB},
+            new byte[]{0xCC,0xCC,0xCC}, new byte[]{0xDD,0xDD,0xDD}, new byte[]{0xEE,0xEE,0xEE},
+            new byte[]{0xFF,0xFF,0xFF}, new byte[]{0x92,0x49,0x24}, new byte[]{0x49,0x24,0x92},
+            new byte[]{0x24,0x92,0x49}, new byte[]{0x6D,0xB6,0xDB}, new byte[]{0xB6,0xDB,0x6D},
+            new byte[]{0xDB,0x6D,0xB6}
+        };
+
+        // 覆写内容（3/7 遍交替，或 35 遍 Gutmann），失败不影响后续强删
         public static void WipeContent(string path, int passes, StringBuilder log)
         {
             long len;
             try { len = new FileInfo(path).Length; } catch { return; }
             if (len <= 0 || len > 4096L * 1024 * 1024) return;
             try { ClearAttributes(path); } catch { }
+
+            bool gutmann = passes >= 35;
+            int total = gutmann ? 35 : passes;
+
             try
             {
                 byte[] buf = new byte[128 * 1024];
@@ -574,24 +592,44 @@ namespace BackendProcessor
                 // 1MB 缓冲减少系统调用次数
                 using (FileStream fs = new FileStream(path, FileMode.Open, FileAccess.Write, FileShare.None, 1 << 20))
                 {
-                    for (int pass = 0; pass < passes; pass++)
+                    for (int pass = 0; pass < total; pass++)
                     {
                         fs.Seek(0, SeekOrigin.Begin);
-                        bool zeroPass = (pass % 2 == 1);   // 奇数遍：全 0x00
-                        if (zeroPass && AsmCore.Available)
+
+                        byte[] pat = null;
+                        bool zeroPass = false;
+                        if (gutmann)
+                        {
+                            // Gutmann：第 1-4 遍随机，第 5-31 遍走 27 种模式，第 32-35 遍随机
+                            if (pass >= 4 && pass < 4 + GUTMANN.Length) pat = GUTMANN[pass - 4];
+                        }
+                        else
+                        {
+                            zeroPass = (pass % 2 == 1);   // 奇数遍：全 0x00
+                        }
+
+                        if (pat != null)
+                        {
+                            for (int i = 0; i < buf.Length; i++) buf[i] = pat[i % pat.Length];
+                        }
+                        else if (zeroPass && AsmCore.Available)
                         {
                             // 汇编 rep stosb 一次填满整块缓冲，整遍复用，不用逐块重填
                             AsmCore.Fill(buf, 0, buf.Length, 0x00);
                         }
+
                         long left = len;
                         while (left > 0)
                         {
                             int n = left > buf.Length ? buf.Length : (int)left;
-                            if (zeroPass)
+                            if (pat == null)
                             {
-                                if (!AsmCore.Available) AsmCore.Fill(buf, 0, n, 0x00);
+                                if (zeroPass)
+                                {
+                                    if (!AsmCore.Available) AsmCore.Fill(buf, 0, n, 0x00);
+                                }
+                                else rnd.NextBytes(buf);
                             }
-                            else rnd.NextBytes(buf);
                             fs.Write(buf, 0, n);
                             left -= n;
                         }
