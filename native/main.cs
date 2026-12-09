@@ -31,7 +31,31 @@ namespace BackendProcessor
             }
             Application.EnableVisualStyles();
             Application.SetCompatibleTextRenderingDefault(false);
-            Application.Run(new MainForm());
+
+            Image logo = null;
+            try
+            {
+                Icon ico = Icon.ExtractAssociatedIcon(Application.ExecutablePath);
+                if (ico != null) logo = ico.ToBitmap();
+            }
+            catch { }
+
+            SplashForm sp = new SplashForm(logo);
+            sp.Show();
+            sp.Refresh();
+
+            DateTime t0 = DateTime.Now;
+            for (int i = 0; i < 6; i++) { Application.DoEvents(); Thread.Sleep(20); }
+
+            MainForm f = new MainForm();
+            while ((DateTime.Now - t0).TotalMilliseconds < 1500)
+            {
+                Application.DoEvents();
+                Thread.Sleep(25);
+            }
+            try { sp.Close(); } catch { }
+
+            Application.Run(f);
             GC.KeepAlive(mtx);
         }
     }
@@ -69,6 +93,9 @@ namespace BackendProcessor
         public string FullPath;
         public long Mem;
         public bool Locked;
+        public double Cpu;
+        public bool HasWindow;
+        public Judge J;
     }
 
     // ---------------- Win32 ----------------
@@ -200,6 +227,82 @@ namespace BackendProcessor
             CloseHandle(h);
             return ok;
         }
+
+        [DllImport("ntdll.dll")]
+        static extern int NtSuspendProcess(IntPtr h);
+        [DllImport("ntdll.dll")]
+        static extern int NtResumeProcess(IntPtr h);
+
+        public static bool Suspend(uint pid)
+        {
+            IntPtr h = OpenProcess(0x0800, false, pid);   // PROCESS_SUSPEND_RESUME
+            if (h == IntPtr.Zero) return false;
+            int r = NtSuspendProcess(h);
+            CloseHandle(h);
+            return r == 0;
+        }
+
+        public static bool Resume(uint pid)
+        {
+            IntPtr h = OpenProcess(0x0800, false, pid);
+            if (h == IntPtr.Zero) return false;
+            int r = NtResumeProcess(h);
+            CloseHandle(h);
+            return r == 0;
+        }
+
+        public static List<uint> Children(uint pid)
+        {
+            List<uint> r = new List<uint>();
+            try
+            {
+                System.Management.ManagementObjectSearcher s =
+                    new System.Management.ManagementObjectSearcher(
+                        "SELECT ProcessId, ParentProcessId FROM Win32_Process");
+                List<uint[]> pairs = new List<uint[]>();
+                foreach (System.Management.ManagementObject mo in s.Get())
+                {
+                    try
+                    {
+                        uint c = Convert.ToUInt32(mo["ProcessId"]);
+                        uint pp = Convert.ToUInt32(mo["ParentProcessId"]);
+                        pairs.Add(new uint[] { c, pp });
+                    }
+                    catch { }
+                }
+                CollectTree(pid, pairs, r, 0);
+            }
+            catch { }
+            return r;
+        }
+
+        static void CollectTree(uint pid, List<uint[]> pairs, List<uint> outList, int depth)
+        {
+            if (depth > 4) return;
+            for (int i = 0; i < pairs.Count; i++)
+            {
+                if (pairs[i][1] != pid) continue;
+                uint c = pairs[i][0];
+                if (outList.Contains(c)) continue;
+                outList.Add(c);
+                CollectTree(c, pairs, outList, depth + 1);
+            }
+        }
+
+        public static int SetPriority(uint pid, int level)
+        {
+            // level: 0 正常, 1 低于正常, 2 最低
+            try
+            {
+                Process p = Process.GetProcessById((int)pid);
+                if (level == 0) p.PriorityClass = ProcessPriorityClass.Normal;
+                else if (level == 1) p.PriorityClass = ProcessPriorityClass.BelowNormal;
+                else p.PriorityClass = ProcessPriorityClass.Idle;
+                p.Dispose();
+                return 0;
+            }
+            catch { return 1; }
+        }
     }
 
     // ---------------- 系统关键进程 ----------------
@@ -321,6 +424,16 @@ namespace BackendProcessor
             SmallImageList = il;
         }
 
+        protected override CreateParams CreateParams
+        {
+            get
+            {
+                CreateParams cp = base.CreateParams;
+                cp.ExStyle |= 0x02000000;   // WS_EX_COMPOSITED：整窗双缓冲，压掉自绘残影
+                return cp;
+            }
+        }
+
         protected override void OnDrawColumnHeader(DrawListViewColumnHeaderEventArgs e)
         {
             using (SolidBrush b = new SolidBrush(T.Head))
@@ -346,7 +459,10 @@ namespace BackendProcessor
             if (e.ItemIndex < 0 || e.SubItem == null) return;
             bool sel = e.Item.Selected;
             bool locked = e.Item.Tag is bool && (bool)e.Item.Tag;
-            Color fg = locked ? T.Sub : (sel ? Color.White : T.Text);
+            Color baseFg = e.Item.ForeColor;
+            if (baseFg.ToArgb() == SystemColors.ControlText.ToArgb() || baseFg == Color.Black)
+                baseFg = T.Text;
+            Color fg = sel ? Color.White : (locked ? T.Sub : baseFg);
             Rectangle r = new Rectangle(e.Bounds.X + 8, e.Bounds.Y, e.Bounds.Width - 12, e.Bounds.Height);
             TextRenderer.DrawText(e.Graphics, e.SubItem.Text, T.F, r, fg,
                 TextFormatFlags.VerticalCenter | TextFormatFlags.Left | TextFormatFlags.EndEllipsis);
@@ -384,19 +500,23 @@ namespace BackendProcessor
     }
 
     // ---------------- 主窗体 ----------------
-    public class MainForm : Form
+    public partial class MainForm : Form
     {
         // 数据
         List<ProcInfo> _all = new List<ProcInfo>();
         List<ProcInfo> _view = new List<ProcInfo>();
         List<string> _shred = new List<string>();
         string _mode = "全部";
+        bool _onlyRisk;
 
         // 骨架
         Panel _header, _tabsBar, _body, _footer;
-        TabBtn[] _tabs = new TabBtn[4];
-        Panel[] _pages = new Panel[4];
+        TabBtn[] _tabs = new TabBtn[8];
+        Panel[] _pages = new Panel[8];
         int _page = 0;
+        RainbowForm _rainbow;
+        DateTime _lastCpuAt = DateTime.MinValue;
+        Dictionary<uint, TimeSpan> _lastCpu = new Dictionary<uint, TimeSpan>();
 
         // 进程页
         TextBox _search;
@@ -413,6 +533,7 @@ namespace BackendProcessor
         Panel _drop;
         DarkList _shredList;
         Label _shredHint;
+        ComboBox _shredPasses;
 
         // 驱动页
         Label _drvState;
@@ -441,7 +562,29 @@ namespace BackendProcessor
 
             SelectPage(0);
             RefreshProcs();
-            Shown += delegate { SelectPage(0); CheckDriver(false); };
+            Shown += delegate
+            {
+                SelectPage(0);
+                CheckDriver(false);
+                try
+                {
+                    _rainbow = new RainbowForm(this);
+                    _rainbow.Attach();
+                }
+                catch { }
+                // 隔一会儿再采一次，CPU 占用才有差值可算
+                ThreadPool.QueueUserWorkItem(delegate
+                {
+                    Thread.Sleep(1500);
+                    try { BeginInvoke(new MethodInvoker(RefreshProcs)); }
+                    catch { }
+                });
+            };
+            Activated += delegate { try { if (_rainbow != null) _rainbow.Follow(); } catch { } };
+            Deactivate += delegate { try { if (_rainbow != null) _rainbow.Hide(); } catch { } };
+            LocationChanged += delegate { try { if (_rainbow != null) _rainbow.Follow(); } catch { } };
+            Resize += delegate { try { if (_rainbow != null) _rainbow.Follow(); } catch { } };
+            FormClosing += delegate { try { if (_rainbow != null) _rainbow.Detach(); } catch { } };
         }
 
         // ---------- 顶部 ----------
@@ -458,7 +601,7 @@ namespace BackendProcessor
                 using (Font fb = new Font("Microsoft YaHei UI", 15f, FontStyle.Bold))
                     e.Graphics.DrawString("后台进程处理器", fb, Brushes.White, 24, 12);
                 using (SolidBrush sb = new SolidBrush(T.Sub))
-                    e.Graphics.DrawString("结束顽固后台 · 清理垃圾 · 粉碎文件 · 内核驱动", T.F, sb, 250, 22);
+                    e.Graphics.DrawString("进程 · 垃圾 · 卸载 · 粉碎 · 巡检 · 下载防护 · 驱动 · 提权审计", T.F, sb, 250, 22);
                 using (SolidBrush sb2 = new SolidBrush(Color.FromArgb(120, 168, 235)))
                     e.Graphics.DrawString("系统  " + Native.WinName(), T.F, sb2, 24, 44);
                 using (Pen p = new Pen(T.Line))
@@ -468,7 +611,7 @@ namespace BackendProcessor
                 using (SolidBrush b = new SolidBrush(T.Accent))
                     e.Graphics.FillEllipse(b, _header.Width - 132, 28, 8, 8);
                 using (SolidBrush b = new SolidBrush(T.Sub))
-                    e.Graphics.DrawString("原生版 · 无运行时", T.F, b, _header.Width - 118, 23);
+                    e.Graphics.DrawString("全功能 · 零运行时", T.F, b, _header.Width - 118, 23);
             };
             Controls.Add(_header);
         }
@@ -486,11 +629,12 @@ namespace BackendProcessor
                     e.Graphics.DrawLine(p, 0, _tabsBar.Height - 1, _tabsBar.Width, _tabsBar.Height - 1);
             };
 
-            string[] names = new string[] { "后台进程", "垃圾清理", "文件粉碎", "内核驱动" };
+            string[] names = new string[] { "后台进程", "垃圾清理", "软件卸载", "文件粉碎",
+                                             "防护巡检", "下载防护", "内核驱动", "提权审计" };
             for (int i = 0; i < names.Length; i++)
             {
                 TabBtn b = new TabBtn(names[i]);
-                b.SetBounds(16 + i * 132, 0, 132, 42);
+                b.SetBounds(12 + i * 118, 0, 118, 42);
                 int idx = i;
                 b.Click += delegate { SelectPage(idx); };
                 _tabs[i] = b;
@@ -506,7 +650,7 @@ namespace BackendProcessor
             _body.Dock = DockStyle.Fill;
             _body.BackColor = T.Bg;
 
-            for (int i = 0; i < 4; i++)
+            for (int i = 0; i < 8; i++)
             {
                 Panel p = new Panel();
                 p.Dock = DockStyle.Fill;
@@ -516,10 +660,14 @@ namespace BackendProcessor
                 _body.Controls.Add(p);
             }
 
-            BuildProcPage();
-            BuildJunkPage();
-            BuildShredPage();
-            BuildDrvPage();
+            BuildProcPage();      // 0
+            BuildJunkPage();      // 1
+            BuildUninstallPage(); // 2
+            BuildShredPage();     // 3
+            BuildPatrolPage();    // 4
+            BuildNetGuardPage();  // 5
+            BuildDrvPage();       // 6
+            BuildAuditPage();     // 7
 
             Controls.Add(_body);
         }
@@ -550,7 +698,7 @@ namespace BackendProcessor
             _modeBox.BackColor = T.PanelAlt;
             _modeBox.ForeColor = T.Text;
             _modeBox.FlatStyle = FlatStyle.Flat;
-            _modeBox.Items.AddRange(new object[] { "全部", "只看占用大" });
+            _modeBox.Items.AddRange(new object[] { "全部", "只看占用大", "只看可疑", "只看捆绑/广告", "只看系统进程" });
             _modeBox.SelectedIndex = 0;
             _modeBox.SelectedIndexChanged += delegate
             {
@@ -581,88 +729,215 @@ namespace BackendProcessor
             pg.Controls.Add(killTop);
 
             _procStat = new Label();
-            _procStat.SetBounds(872, 20, 200, 20);
+            _procStat.SetBounds(700, 490, 364, 22);
             _procStat.ForeColor = T.Sub;
             _procStat.TextAlign = ContentAlignment.MiddleRight;
             pg.Controls.Add(_procStat);
 
             _list = new DarkList();
-            _list.SetBounds(16, 56, 1048, 470);
-            _list.Columns.Add("PID", 80);
-            _list.Columns.Add("名称", 220);
-            _list.Columns.Add("内存", 100);
-            _list.Columns.Add("路径（双击打开所在文件夹）", 640);
+            _list.SetBounds(16, 56, 1048, 428);
+            _list.Columns.Add("PID", 62);
+            _list.Columns.Add("名称", 168);
+            _list.Columns.Add("内存", 82);
+            _list.Columns.Add("CPU", 54);
+            _list.Columns.Add("风险", 84);
+            _list.Columns.Add("类型", 88);
+            _list.Columns.Add("路径（双击打开所在文件夹）", 508);
             _list.DoubleClick += delegate { OpenLocation(); };
+            _list.MouseUp += ProcMenu;
             pg.Controls.Add(_list);
 
             _procHint = new Label();
-            _procHint.SetBounds(16, 532, 1048, 22);
+            _procHint.SetBounds(16, 490, 660, 22);
             _procHint.ForeColor = T.Sub;
-            _procHint.Text = "提示：排序按内存从大到小；系统进程和正在使用的程序标灰，不能结束。";
+            _procHint.Text = "双击一行打开所在文件夹 · 右键有更多操作";
             pg.Controls.Add(_procHint);
         }
 
         // 垃圾清理页
+        List<JunkTarget> _junkTargets = new List<JunkTarget>();
+        DarkList _junkList;
+        bool _junkDeep;
+
         void BuildJunkPage()
         {
             Panel pg = _pages[1];
 
             Label t = new Label();
-            t.Text = "垃圾清理";
+            t.Text = "垃圾清理 · 19 类目标";
             t.Font = T.FB;
             t.ForeColor = T.Text;
-            t.SetBounds(20, 18, 300, 26);
+            t.SetBounds(20, 18, 400, 26);
             pg.Controls.Add(t);
 
             Label d = new Label();
-            d.Text = "清临时文件、系统缓存和回收站。只删缓存文件，不动个人文档。";
+            d.Text = "只删缓存和临时文件，不动个人文档。列表里选中的项会被清理，默认全选。";
             d.ForeColor = T.Sub;
-            d.SetBounds(20, 46, 800, 22);
+            d.SetBounds(20, 46, 960, 22);
             pg.Controls.Add(d);
 
-            FlatBtn b1 = new FlatBtn("扫描可清理空间");
-            b1.SetBounds(20, 86, 160, 36);
-            b1.Click += delegate { ScanJunk(); };
-            pg.Controls.Add(b1);
+            FlatBtn s = new FlatBtn("扫描可清理空间");
+            s.SetBounds(20, 84, 158, 34);
+            s.Click += delegate { ScanJunk(); };
+            pg.Controls.Add(s);
 
-            FlatBtn b2 = new FlatBtn("清理临时文件");
-            b2.SetBounds(192, 86, 150, 36);
-            b2.Base = Color.FromArgb(28, 62, 52);
-            b2.Hover = Color.FromArgb(36, 84, 68);
-            b2.Border = Color.FromArgb(50, 110, 88);
-            b2.Click += delegate { CleanTemp(); };
-            pg.Controls.Add(b2);
+            FlatBtn c = new FlatBtn("清理选中项");
+            c.SetBounds(190, 84, 136, 34);
+            c.Base = Color.FromArgb(28, 62, 52);
+            c.Hover = Color.FromArgb(36, 84, 68);
+            c.Border = Color.FromArgb(50, 110, 88);
+            c.Click += delegate { CleanJunk(); };
+            pg.Controls.Add(c);
 
-            FlatBtn b3 = new FlatBtn("清空回收站");
-            b3.SetBounds(354, 86, 130, 36);
-            b3.Base = Color.FromArgb(64, 48, 28);
-            b3.Hover = Color.FromArgb(86, 64, 36);
-            b3.Border = Color.FromArgb(120, 90, 46);
-            b3.Click += delegate { EmptyBin(); };
-            pg.Controls.Add(b3);
+            FlatBtn b = new FlatBtn("清空回收站");
+            b.SetBounds(338, 84, 118, 34);
+            b.Base = Color.FromArgb(64, 48, 28);
+            b.Hover = Color.FromArgb(86, 64, 36);
+            b.Border = Color.FromArgb(120, 90, 46);
+            b.Click += delegate { EmptyBin(); };
+            pg.Controls.Add(b);
+
+            FlatBtn dm = new FlatBtn("标准扫描");
+            dm.SetBounds(468, 84, 108, 34);
+            dm.Click += delegate(object o, EventArgs e)
+            {
+                _junkDeep = !_junkDeep;
+                ((FlatBtn)o).Text = _junkDeep ? "深度扫描" : "标准扫描";
+                ScanJunk();
+            };
+            pg.Controls.Add(dm);
+
+            FlatBtn all = new FlatBtn("全选 / 反选");
+            all.SetBounds(588, 84, 104, 34);
+            all.Click += delegate { SelectAllJunk(); };
+            pg.Controls.Add(all);
 
             _junkInfo = new Label();
-            _junkInfo.SetBounds(20, 136, 900, 24);
+            _junkInfo.SetBounds(704, 92, 360, 20);
             _junkInfo.ForeColor = Color.FromArgb(150, 200, 255);
-            _junkInfo.Text = "还没扫描。";
+            _junkInfo.TextAlign = ContentAlignment.MiddleRight;
+            _junkInfo.Text = "还没扫描";
             pg.Controls.Add(_junkInfo);
 
-            _junkLog = new TextBox();
-            _junkLog.Multiline = true;
-            _junkLog.ScrollBars = ScrollBars.Vertical;
-            _junkLog.ReadOnly = true;
-            _junkLog.BackColor = T.Panel;
-            _junkLog.ForeColor = T.Sub;
-            _junkLog.BorderStyle = BorderStyle.None;
-            _junkLog.Font = new Font("Consolas", 9f);
-            _junkLog.SetBounds(20, 172, 1044, 380);
-            pg.Controls.Add(_junkLog);
+            _junkList = new DarkList();
+            _junkList.SetBounds(20, 130, 1044, 338);
+            _junkList.Columns.Add("项目", 250);
+            _junkList.Columns.Add("大小", 105);
+            _junkList.Columns.Add("文件数", 85);
+            _junkList.Columns.Add("说明", 580);
+            _junkList.DoubleClick += delegate { ToggleJunkRow(); };
+            pg.Controls.Add(_junkList);
+
+            Label hint = new Label();
+            hint.SetBounds(20, 474, 1044, 20);
+            hint.ForeColor = T.Sub;
+            hint.Text = "提示：双击一行可以单独排除 / 恢复该项；标黄的清理前会再问一次。";
+            pg.Controls.Add(hint);
+        }
+
+        void ScanJunk()
+        {
+            _junkInfo.Text = "正在扫描…";
+            _junkList.Items.Clear();
+            Application.DoEvents();
+            bool deep = _junkDeep;
+            List<JunkTarget> got = null;
+            RunAsync(delegate
+            {
+                List<JunkTarget> list = Junk.BuildTargets(deep);
+                for (int i = 0; i < list.Count; i++) Junk.Measure(list[i], 200000);
+                got = list;
+            }, delegate
+            {
+                _junkTargets = got == null ? new List<JunkTarget>() : got;
+                RenderJunk();
+                long total = 0;
+                int files = 0;
+                for (int i = 0; i < _junkTargets.Count; i++)
+                {
+                    total += _junkTargets[i].Size;
+                    files += _junkTargets[i].Files;
+                }
+                _junkInfo.Text = string.Format("可清理约 {0} MB · {1} 个文件", total / 1048576, files);
+            });
+        }
+
+        void RenderJunk()
+        {
+            _junkList.BeginUpdate();
+            _junkList.Items.Clear();
+            for (int i = 0; i < _junkTargets.Count; i++)
+            {
+                JunkTarget jt = _junkTargets[i];
+                ListViewItem it = new ListViewItem(jt.Name);
+                it.SubItems.Add(jt.Recycle ? "—" : (jt.Size / 1048576.0).ToString("0.0") + " MB");
+                it.SubItems.Add(jt.Recycle ? "—" : jt.Files.ToString());
+                it.SubItems.Add(jt.Note);
+                if (jt.Risky) it.ForeColor = Color.FromArgb(235, 190, 120);
+                else it.ForeColor = T.Text;
+                _junkList.Items.Add(it);
+            }
+            _junkList.EndUpdate();
+            for (int i = 0; i < _junkList.Items.Count; i++) _junkList.Items[i].Selected = true;
+        }
+
+        void ToggleJunkRow()
+        {
+            if (_junkList.SelectedIndices.Count == 0) return;
+            int i = _junkList.SelectedIndices[0];
+            if (i >= 0 && i < _junkList.Items.Count)
+                _junkList.Items[i].Selected = !_junkList.Items[i].Selected;
+        }
+
+        void SelectAllJunk()
+        {
+            bool anyUnsel = false;
+            for (int i = 0; i < _junkList.Items.Count; i++)
+                if (!_junkList.Items[i].Selected) { anyUnsel = true; break; }
+            for (int i = 0; i < _junkList.Items.Count; i++)
+                _junkList.Items[i].Selected = anyUnsel;
+        }
+
+        void CleanJunk()
+        {
+            if (_junkTargets.Count == 0) { ScanJunk(); return; }
+            List<JunkTarget> chosen = new List<JunkTarget>();
+            bool risky = false;
+            for (int i = 0; i < _junkTargets.Count && i < _junkList.Items.Count; i++)
+            {
+                _junkTargets[i].Selected = _junkList.Items[i].Selected;
+                if (_junkTargets[i].Selected)
+                {
+                    chosen.Add(_junkTargets[i]);
+                    if (_junkTargets[i].Risky) risky = true;
+                }
+            }
+            if (chosen.Count == 0)
+            {
+                MessageBox.Show("一项都没选。列表里高亮的就是会清理的项。", "提示",
+                    MessageBoxButtons.OK, MessageBoxIcon.Information);
+                return;
+            }
+            string tip = "清理选中的 " + chosen.Count + " 项？正在运行的程序占用的文件会自动跳过。";
+            if (risky) tip += "\r\n\r\n注意：里面有标黄的深度项（比如旧系统备份），删了就找不回来了。";
+            if (MessageBox.Show(tip, "确认清理", MessageBoxButtons.YesNo,
+                risky ? MessageBoxIcon.Warning : MessageBoxIcon.Question) != DialogResult.Yes) return;
+
+            _junkInfo.Text = "正在清理…";
+            Junk.CleanResult res = null;
+            RunAsync(delegate { res = Junk.Clean(chosen); }, delegate
+            {
+                if (res == null) { _junkInfo.Text = "清理失败"; return; }
+                _junkInfo.Text = string.Format("释放 {0} MB · 删除 {1} 个 · 跳过 {2} 个",
+                    res.Freed / 1048576, res.Deleted, res.Skipped);
+                ScanJunk();
+            });
         }
 
         // 文件粉碎页
         void BuildShredPage()
         {
-            Panel pg = _pages[2];
+            Panel pg = _pages[3];
 
             Label t = new Label();
             t.Text = "文件粉碎 · 黑洞";
@@ -725,14 +1000,24 @@ namespace BackendProcessor
             clear.Click += delegate { _shred.Clear(); RenderShred(); };
             pg.Controls.Add(clear);
 
+            _shredPasses = new ComboBox();
+            _shredPasses.DropDownStyle = ComboBoxStyle.DropDownList;
+            _shredPasses.SetBounds(372, 248, 122, 28);
+            _shredPasses.BackColor = T.PanelAlt;
+            _shredPasses.ForeColor = T.Text;
+            _shredPasses.FlatStyle = FlatStyle.Flat;
+            _shredPasses.Items.AddRange(new object[] { "覆写 3 遍", "覆写 7 遍（更彻底）" });
+            _shredPasses.SelectedIndex = 0;
+            pg.Controls.Add(_shredPasses);
+
             _shredHint = new Label();
-            _shredHint.SetBounds(376, 254, 600, 20);
+            _shredHint.SetBounds(506, 254, 560, 20);
             _shredHint.ForeColor = T.Sub;
             _shredHint.Text = "待处理 0 项";
             pg.Controls.Add(_shredHint);
 
             _shredList = new DarkList();
-            _shredList.SetBounds(20, 288, 1044, 268);
+            _shredList.SetBounds(20, 288, 1044, 190);
             _shredList.Columns.Add("文件", 900);
             _shredList.Columns.Add("大小", 120);
             pg.Controls.Add(_shredList);
@@ -741,7 +1026,7 @@ namespace BackendProcessor
         // 内核驱动页
         void BuildDrvPage()
         {
-            Panel pg = _pages[3];
+            Panel pg = _pages[6];
 
             Label t = new Label();
             t.Text = "内核驱动 · PCKiller";
@@ -790,7 +1075,7 @@ namespace BackendProcessor
             _drvLog.ForeColor = T.Sub;
             _drvLog.BorderStyle = BorderStyle.None;
             _drvLog.Font = new Font("Consolas", 9f);
-            _drvLog.SetBounds(20, 280, 1044, 276);
+            _drvLog.SetBounds(20, 280, 1044, 196);
             pg.Controls.Add(_drvLog);
         }
 
@@ -840,7 +1125,7 @@ namespace BackendProcessor
         void SelectPage(int idx)
         {
             _page = idx;
-            for (int i = 0; i < 4; i++)
+            for (int i = 0; i < 8; i++)
             {
                 _tabs[i].Active = (i == idx);
                 _tabs[i].Invalidate();
@@ -855,7 +1140,47 @@ namespace BackendProcessor
             _procStat.Text = "正在读取…";
             Application.DoEvents();
             _all = Native.Collect();
-            foreach (ProcInfo p in _all) p.Locked = p.Locked || Guard.IsProtected(p);
+
+            DateTime now = DateTime.Now;
+            double spanMs = _lastCpuAt == DateTime.MinValue ? 0 : (now - _lastCpuAt).TotalMilliseconds;
+            int cores = Environment.ProcessorCount;
+            Dictionary<uint, TimeSpan> cur = new Dictionary<uint, TimeSpan>();
+
+            for (int i = 0; i < _all.Count; i++)
+            {
+                ProcInfo p = _all[i];
+                double cpu = 0;
+                bool hasWin = false;
+                try
+                {
+                    Process pr = Process.GetProcessById((int)p.Pid);
+                    try { hasWin = pr.MainWindowHandle != IntPtr.Zero; } catch { }
+                    TimeSpan ts = pr.TotalProcessorTime;
+                    cur[p.Pid] = ts;
+                    if (spanMs > 200)
+                    {
+                        TimeSpan old;
+                        if (_lastCpu.TryGetValue(p.Pid, out old))
+                            cpu = (ts - old).TotalMilliseconds / spanMs / cores * 100.0;
+                    }
+                    pr.Dispose();
+                }
+                catch { }
+                if (cpu < 0) cpu = 0;
+                if (cpu > 100) cpu = 100;
+                p.Cpu = cpu;
+                p.HasWindow = hasWin;
+            }
+            _lastCpuAt = now;
+            _lastCpu = cur;
+
+            uint self = (uint)Process.GetCurrentProcess().Id;
+            for (int i = 0; i < _all.Count; i++)
+            {
+                ProcInfo p = _all[i];
+                p.J = RiskEngine.Evaluate(p, self, p.HasWindow, p.Cpu);
+                p.Locked = p.Locked || p.J.Protected || p.J.Restricted;
+            }
             ApplyFilter();
         }
 
@@ -871,26 +1196,187 @@ namespace BackendProcessor
                     if (hay.IndexOf(kw) < 0) continue;
                 }
                 if (_mode == "只看占用大" && p.Mem < 200L * 1024 * 1024) continue;
+                if (_mode == "只看可疑" && (p.J == null || p.J.Score < 30)) continue;
+                if (_mode == "只看捆绑/广告" && (p.J == null || p.J.Risk.IndexOf("捆绑", StringComparison.Ordinal) < 0)) continue;
+                if (_mode == "只看系统进程" && (p.J == null || !p.J.Protected)) continue;
                 _view.Add(p);
             }
             _view.Sort(delegate(ProcInfo a, ProcInfo b) { return b.Mem.CompareTo(a.Mem); });
 
             _list.BeginUpdate();
+            ImageList keepRows = _list.SmallImageList;
+            _list.SmallImageList = null;
             _list.Items.Clear();
             foreach (ProcInfo p in _view)
             {
                 ListViewItem it = new ListViewItem(p.Pid.ToString());
                 it.SubItems.Add(p.Name);
                 it.SubItems.Add((p.Mem / 1048576.0).ToString("0.0") + " MB");
+                it.SubItems.Add(p.Cpu > 0.05 ? p.Cpu.ToString("0.0") + "%" : "-");
+                it.SubItems.Add(p.J == null ? "" : p.J.Risk);
+                it.SubItems.Add(p.J == null ? "" : p.J.Category);
                 it.SubItems.Add(p.FullPath);
                 it.Tag = p.Locked;
+
+                if (p.J != null && p.J.Score >= 55) it.ForeColor = Color.FromArgb(245, 135, 135);
+                else if (p.J != null && p.J.Score >= 30) it.ForeColor = Color.FromArgb(238, 192, 120);
+                else if (p.J != null && p.J.Protected) it.ForeColor = Color.FromArgb(125, 140, 160);
+                else it.ForeColor = T.Text;
+
                 _list.Items.Add(it);
             }
+            _list.SmallImageList = keepRows;
             _list.EndUpdate();
+            if (_list.Items.Count > 0)
+            {
+                try { _list.Items[0].EnsureVisible(); } catch { }
+                try { _list.TopItem = _list.Items[0]; } catch { }
+            }
+            try { _list.Refresh(); } catch { }
 
             long total = 0;
-            foreach (ProcInfo p in _all) total += p.Mem;
-            _procStat.Text = string.Format("共 {0} 个进程，占用 {1} MB", _all.Count, total / 1048576);
+            int risk = 0, prot = 0;
+            foreach (ProcInfo p in _all)
+            {
+                total += p.Mem;
+                if (p.J != null && p.J.Score >= 30) risk++;
+                if (p.J != null && p.J.Protected) prot++;
+            }
+            _procStat.Text = string.Format("共 {0} 个 · {1} MB · 可疑 {2} · 受保护 {3}",
+                _all.Count, total / 1048576, risk, prot);
+        }
+
+        ProcInfo PickedProc()
+        {
+            if (_list.SelectedIndices.Count == 0) return null;
+            int i = _list.SelectedIndices[0];
+            if (i < 0 || i >= _view.Count) return null;
+            return _view[i];
+        }
+
+        void ProcMenu(object sender, MouseEventArgs e)
+        {
+            if (e.Button != MouseButtons.Right) return;
+            ProcInfo p = PickedProc();
+            if (p == null) return;
+
+            ContextMenuStrip m = new ContextMenuStrip();
+            m.BackColor = T.PanelAlt;
+            m.ForeColor = T.Text;
+            m.Font = T.F;
+            m.Renderer = new ToolStripProfessionalRenderer(new DarkMenuColor());
+            m.ShowImageMargin = false;
+
+            m.Items.Add("打开文件位置", null, delegate { OpenLocation(); });
+            m.Items.Add("复制完整路径", null, delegate
+            {
+                try { Clipboard.SetText(p.FullPath == null ? "" : p.FullPath); } catch { }
+            });
+            m.Items.Add(new ToolStripSeparator());
+
+            ToolStripMenuItem kill = new ToolStripMenuItem(p.Locked ? "结束进程（受保护，不可用）" : "结束进程");
+            kill.Enabled = !p.Locked;
+            kill.Click += delegate { KillOne(p); };
+            m.Items.Add(kill);
+
+            ToolStripMenuItem tree = new ToolStripMenuItem("结束整个进程树");
+            tree.Enabled = !p.Locked;
+            tree.Click += delegate { KillTree(p); };
+            m.Items.Add(tree);
+
+            m.Items.Add(new ToolStripSeparator());
+
+            ToolStripMenuItem sus = new ToolStripMenuItem("挂起进程（冻结，不杀）");
+            sus.Click += delegate
+            {
+                bool ok = Native.Suspend(p.Pid);
+                MessageBox.Show(ok ? "已挂起：" + p.Name + "\r\n它不再占用 CPU，随时可以恢复。"
+                                   : "挂起失败，可能权限不够。",
+                    "挂起", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                RefreshProcs();
+            };
+            m.Items.Add(sus);
+
+            ToolStripMenuItem res = new ToolStripMenuItem("恢复进程");
+            res.Click += delegate
+            {
+                bool ok = Native.Resume(p.Pid);
+                MessageBox.Show(ok ? "已恢复：" + p.Name : "恢复失败。", "恢复",
+                    MessageBoxButtons.OK, MessageBoxIcon.Information);
+                RefreshProcs();
+            };
+            m.Items.Add(res);
+
+            m.Items.Add(new ToolStripSeparator());
+
+            m.Items.Add("优先级降到最低", null, delegate
+            {
+                if (Native.SetPriority(p.Pid, 2) == 0) RefreshProcs();
+                else MessageBox.Show("改不了，权限不够。", "优先级", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+            });
+            m.Items.Add("优先级恢复普通", null, delegate
+            {
+                if (Native.SetPriority(p.Pid, 0) == 0) RefreshProcs();
+                else MessageBox.Show("改不了，权限不够。", "优先级", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+            });
+
+            m.Items.Add(new ToolStripSeparator());
+            m.Items.Add("看判定依据", null, delegate { ShowJudge(p); });
+
+            m.Show(_list, e.Location);
+        }
+
+        void KillOne(ProcInfo p)
+        {
+            if (MessageBox.Show("结束 " + p.Name + "（PID " + p.Pid + "）？", "确认",
+                MessageBoxButtons.YesNo, MessageBoxIcon.Question) != DialogResult.Yes) return;
+            bool ok = Native.Kill(p.Pid);
+            MessageBox.Show(ok ? "已结束。" : "结束失败，权限不够或进程已被保护。", "结果",
+                MessageBoxButtons.OK, ok ? MessageBoxIcon.Information : MessageBoxIcon.Warning);
+            RefreshProcs();
+        }
+
+        void KillTree(ProcInfo p)
+        {
+            List<uint> kids = Native.Children(p.Pid);
+            string tip = "结束 " + p.Name + " 以及它的 " + kids.Count + " 个子进程？\r\n\r\n子进程会先被结束，避免自动重生。";
+            if (MessageBox.Show(tip, "确认结束进程树", MessageBoxButtons.YesNo, MessageBoxIcon.Warning) != DialogResult.Yes) return;
+
+            int ok = 0;
+            for (int i = 0; i < kids.Count; i++) if (Native.Kill(kids[i])) ok++;
+            if (Native.Kill(p.Pid)) ok++;
+            MessageBox.Show(string.Format("共结束 {0} 个进程。", ok), "结果", MessageBoxButtons.OK, MessageBoxIcon.Information);
+            RefreshProcs();
+        }
+
+        void ShowJudge(ProcInfo p)
+        {
+            if (p.J == null) return;
+            StringBuilder sb = new StringBuilder();
+            sb.AppendLine("名称：" + p.Name);
+            sb.AppendLine("PID：" + p.Pid);
+            sb.AppendLine("路径：" + (p.FullPath.Length == 0 ? "（读不到）" : p.FullPath));
+            sb.AppendLine("内存：" + (p.Mem / 1048576.0).ToString("0.0") + " MB   CPU：" + p.Cpu.ToString("0.0") + "%");
+            sb.AppendLine();
+            sb.AppendLine("风险分：" + p.J.Score + " / 100");
+            sb.AppendLine("风险：" + p.J.Risk);
+            sb.AppendLine("结论：" + p.J.Verdict);
+            sb.AppendLine("类型：" + p.J.Category);
+            sb.AppendLine("标签：" + (p.J.Tags.Length == 0 ? "（无）" : p.J.Tags));
+            if (p.J.Protected) sb.AppendLine("保护原因：" + p.J.ProtectReason);
+            sb.AppendLine();
+            sb.AppendLine(p.J.Advice);
+            MessageBox.Show(sb.ToString(), "判定依据", MessageBoxButtons.OK, MessageBoxIcon.Information);
+        }
+
+        class DarkMenuColor : ProfessionalColorTable
+        {
+            public override Color MenuItemSelected { get { return T.Sel; } }
+            public override Color MenuItemBorder { get { return T.Accent; } }
+            public override Color ToolStripDropDownBackground { get { return T.PanelAlt; } }
+            public override Color MenuBorder { get { return T.Line; } }
+            public override Color SeparatorDark { get { return T.Line; } }
+            public override Color SeparatorLight { get { return T.Line; } }
         }
 
         void OpenLocation()
@@ -1008,89 +1494,6 @@ namespace BackendProcessor
             return sum;
         }
 
-        void ScanJunk()
-        {
-            _junkInfo.Text = "正在扫描…";
-            Application.DoEvents();
-            string[] dirs = new string[]
-            {
-                Path.GetTempPath(),
-                @"C:\Windows\Temp",
-                Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData) + @"\Temp",
-                Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData) + @"\Microsoft\Windows\INetCache"
-            };
-            long total = 0;
-            StringBuilder sb = new StringBuilder();
-            foreach (string d in dirs)
-            {
-                if (!Directory.Exists(d)) continue;
-                long s = DirSize(d);
-                total += s;
-                sb.AppendLine(string.Format("{0,10}   {1}", (s / 1048576.0).ToString("0.0") + " MB", d));
-            }
-            _junkInfo.Text = string.Format("可清理约 {0} MB", total / 1048576);
-            _junkLog.Text = "扫描结果：\r\n" + sb.ToString() + "\r\n点「清理临时文件」动手。";
-        }
-
-        void CleanTemp()
-        {
-            if (MessageBox.Show("清理临时文件？正在运行的程序占用的文件会自动跳过。", "确认",
-                MessageBoxButtons.YesNo, MessageBoxIcon.Question) != DialogResult.Yes) return;
-
-            string[] dirs = new string[]
-            {
-                Path.GetTempPath(),
-                @"C:\Windows\Temp",
-                Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData) + @"\Temp"
-            };
-            long freed = 0;
-            int okFile = 0, skip = 0;
-            StringBuilder log = new StringBuilder();
-            foreach (string d in dirs)
-            {
-                if (!Directory.Exists(d)) continue;
-                log.AppendLine("清理 " + d);
-                freed += CleanDir(d, ref okFile, ref skip);
-            }
-            _junkInfo.Text = string.Format("清掉 {0} MB，删了 {1} 个文件，{2} 个被占用跳过。",
-                freed / 1048576, okFile, skip);
-            _junkLog.Text = log.ToString();
-        }
-
-        long CleanDir(string dir, ref int okFile, ref int skip)
-        {
-            long freed = 0;
-            try
-            {
-                foreach (string f in Directory.GetFiles(dir))
-                {
-                    try
-                    {
-                        long len = new FileInfo(f).Length;
-                        File.SetAttributes(f, FileAttributes.Normal);
-                        File.Delete(f);
-                        freed += len;
-                        okFile++;
-                    }
-                    catch { skip++; }
-                }
-            }
-            catch { }
-            try
-            {
-                foreach (string d in Directory.GetDirectories(dir))
-                {
-                    try
-                    {
-                        freed += CleanDir(d, ref okFile, ref skip);
-                        try { Directory.Delete(d, false); } catch { }
-                    }
-                    catch { }
-                }
-            }
-            catch { }
-            return freed;
-        }
 
         void EmptyBin()
         {
@@ -1141,29 +1544,41 @@ namespace BackendProcessor
         void RunShred()
         {
             if (_shred.Count == 0) return;
-            if (MessageBox.Show("开始粉碎 " + _shred.Count + " 项？覆写三次后删除，不可恢复。", "确认",
-                MessageBoxButtons.YesNo, MessageBoxIcon.Warning) != DialogResult.Yes) return;
+            int passes = (_shredPasses != null && _shredPasses.SelectedIndex == 1) ? 7 : 3;
+            string tip = "开始粉碎 " + _shred.Count + " 项？\r\n\r\n用 " + passes +
+                         " 遍覆写（随机 + 补零交替）后再删除，普通恢复软件找不回来。";
+            if (MessageBox.Show(tip, "确认粉碎", MessageBoxButtons.YesNo, MessageBoxIcon.Warning) != DialogResult.Yes) return;
 
-            int ok = 0, fail = 0;
+            List<string> items = new List<string>(_shred);
             StringBuilder log = new StringBuilder();
-            foreach (string f in _shred)
+            Shredder.Cancel = false;
+            _shredHint.Text = "正在粉碎 " + items.Count + " 项…";
+            int ok = 0, fail = 0;
+
+            RunAsync(delegate
             {
-                try
+                for (int i = 0; i < items.Count; i++)
                 {
-                    if (Directory.Exists(f)) ShredDir(f, log);
-                    else ShredFile(f, log);
-                    ok++;
+                    try
+                    {
+                        if (Directory.Exists(items[i])) Shredder.RunDir(items[i], passes, log);
+                        else Shredder.RunFile(items[i], passes, log);
+                        ok++;
+                    }
+                    catch (Exception ex)
+                    {
+                        fail++;
+                        log.AppendLine("失败 " + items[i] + " : " + ex.Message);
+                    }
                 }
-                catch (Exception ex)
-                {
-                    fail++;
-                    log.AppendLine("失败 " + f + " : " + ex.Message);
-                }
-            }
-            _shred.Clear();
-            RenderShred();
-            MessageBox.Show(string.Format("处理完 {0} 项，失败 {1} 项。", ok, fail), "粉碎结果",
-                MessageBoxButtons.OK, MessageBoxIcon.Information);
+            }, delegate
+            {
+                _shred.Clear();
+                RenderShred();
+                _shredHint.Text = "待处理 0 项 · 上次 " + ok + " 成功 / " + fail + " 失败";
+                MessageBox.Show(string.Format("处理完 {0} 项，失败 {1} 项。", ok, fail), "粉碎结果",
+                    MessageBoxButtons.OK, MessageBoxIcon.Information);
+            });
         }
 
         void ShredDir(string dir, StringBuilder log)
