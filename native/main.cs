@@ -561,18 +561,20 @@ namespace BackendProcessor
             BuildHeader();
 
             SelectPage(0);
-            RefreshProcs();
+            _procStat.Text = "正在读取…";   // 不在这里同步扫进程，窗口先出来
             Shown += delegate
             {
                 SelectPage(0);
                 CheckDriver(false);
-                try
-                {
-                    _rainbow = new RainbowForm(this);
-                    _rainbow.Attach();
-                }
-                catch { }
+                // 彩虹光带已按用户要求移除：分层窗口每帧上传整窗位图，
+                // 在低配机器上会拖死 UI 线程，这里不再创建。
                 // 隔一会儿再采一次，CPU 占用才有差值可算
+                ThreadPool.QueueUserWorkItem(delegate
+                {
+                    Thread.Sleep(150);
+                    try { BeginInvoke(new MethodInvoker(RefreshProcs)); }
+                    catch { }
+                });
                 ThreadPool.QueueUserWorkItem(delegate
                 {
                     Thread.Sleep(1500);
@@ -703,7 +705,7 @@ namespace BackendProcessor
             _modeBox.SelectedIndexChanged += delegate
             {
                 _mode = _modeBox.SelectedItem.ToString();
-                ApplyFilter();
+                        ApplyFilter();
             };
             pg.Controls.Add(_modeBox);
 
@@ -947,7 +949,7 @@ namespace BackendProcessor
             pg.Controls.Add(t);
 
             Label d = new Label();
-            d.Text = "拖文件或文件夹到这里，三次随机覆写再删除，普通恢复软件找不回来。";
+            d.Text = "拖文件或文件夹到这里：先随机覆写，再夺权强删；删不掉会结束占用进程，仍不行就登记重启后自动删除。";
             d.ForeColor = T.Sub;
             d.SetBounds(20, 46, 900, 22);
             pg.Controls.Add(d);
@@ -967,7 +969,7 @@ namespace BackendProcessor
                 using (SolidBrush b = new SolidBrush(T.Sub))
                     e.Graphics.DrawString("拖到这里，准备粉碎", T.FB, b, 380, 56);
                 using (SolidBrush b = new SolidBrush(Color.FromArgb(110, 124, 142)))
-                    e.Graphics.DrawString("文件、整个文件夹、快捷方式都行，可以一次拖多个", T.F, b, 332, 88);
+                    e.Graphics.DrawString("文件、整个文件夹、快捷方式都行；只读/隐藏/被占用/超长路径都能处理", T.F, b, 300, 88);
             };
             _drop.DragEnter += delegate(object s, DragEventArgs e)
             {
@@ -1135,53 +1137,69 @@ namespace BackendProcessor
         }
 
         // ---------- 进程 ----------
+        bool _refreshing;
+
         void RefreshProcs()
         {
+            if (_refreshing) return;
+            _refreshing = true;
             _procStat.Text = "正在读取…";
-            Application.DoEvents();
-            _all = Native.Collect();
 
             DateTime now = DateTime.Now;
             double spanMs = _lastCpuAt == DateTime.MinValue ? 0 : (now - _lastCpuAt).TotalMilliseconds;
             int cores = Environment.ProcessorCount;
-            Dictionary<uint, TimeSpan> cur = new Dictionary<uint, TimeSpan>();
+            Dictionary<uint, TimeSpan> lastCpu = _lastCpu;
+            uint self = (uint)Process.GetCurrentProcess().Id;
 
-            for (int i = 0; i < _all.Count; i++)
+            // 全部放到后台线程：窗口先出来，数据后填，避免启动卡十秒
+            ThreadPool.QueueUserWorkItem(delegate
             {
-                ProcInfo p = _all[i];
-                double cpu = 0;
-                bool hasWin = false;
+                List<ProcInfo> all = new List<ProcInfo>();
+                Dictionary<uint, TimeSpan> cur = new Dictionary<uint, TimeSpan>();
+                try { all = Native.Collect(); } catch { }
+
+                for (int i = 0; i < all.Count; i++)
+                {
+                    ProcInfo p = all[i];
+                    double cpu = 0;
+                    bool hasWin = false;
+                    try
+                    {
+                        Process pr = Process.GetProcessById((int)p.Pid);
+                        try { hasWin = pr.MainWindowHandle != IntPtr.Zero; } catch { }
+                        TimeSpan ts = pr.TotalProcessorTime;
+                        cur[p.Pid] = ts;
+                        if (spanMs > 200)
+                        {
+                            TimeSpan old;
+                            if (lastCpu.TryGetValue(p.Pid, out old))
+                                cpu = (ts - old).TotalMilliseconds / spanMs / cores * 100.0;
+                        }
+                        pr.Dispose();
+                    }
+                    catch { }
+                    if (cpu < 0) cpu = 0;
+                    if (cpu > 100) cpu = 100;
+                    p.Cpu = cpu;
+                    p.HasWindow = hasWin;
+
+                    try { p.J = RiskEngine.Evaluate(p, self, p.HasWindow, p.Cpu); } catch { }
+                    p.Locked = p.Locked || (p.J != null && (p.J.Protected || p.J.Restricted));
+                }
+
                 try
                 {
-                    Process pr = Process.GetProcessById((int)p.Pid);
-                    try { hasWin = pr.MainWindowHandle != IntPtr.Zero; } catch { }
-                    TimeSpan ts = pr.TotalProcessorTime;
-                    cur[p.Pid] = ts;
-                    if (spanMs > 200)
+                    BeginInvoke(new MethodInvoker(delegate
                     {
-                        TimeSpan old;
-                        if (_lastCpu.TryGetValue(p.Pid, out old))
-                            cpu = (ts - old).TotalMilliseconds / spanMs / cores * 100.0;
-                    }
-                    pr.Dispose();
+                        _all = all;
+                        _lastCpu = cur;
+                        _lastCpuAt = now;
+                        _refreshing = false;
+                        ApplyFilter();
+                    }));
                 }
-                catch { }
-                if (cpu < 0) cpu = 0;
-                if (cpu > 100) cpu = 100;
-                p.Cpu = cpu;
-                p.HasWindow = hasWin;
-            }
-            _lastCpuAt = now;
-            _lastCpu = cur;
-
-            uint self = (uint)Process.GetCurrentProcess().Id;
-            for (int i = 0; i < _all.Count; i++)
-            {
-                ProcInfo p = _all[i];
-                p.J = RiskEngine.Evaluate(p, self, p.HasWindow, p.Cpu);
-                p.Locked = p.Locked || p.J.Protected || p.J.Restricted;
-            }
-            ApplyFilter();
+                catch { _refreshing = false; }
+            });
         }
 
         void ApplyFilter()

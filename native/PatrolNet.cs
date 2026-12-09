@@ -743,58 +743,80 @@ namespace BackendProcessor
 
         public static void RunFile(string path, int passes, StringBuilder log)
         {
-            if (!File.Exists(path)) return;
-            long len;
-            try { len = new FileInfo(path).Length; } catch { return; }
-            try { File.SetAttributes(path, FileAttributes.Normal); } catch { }
+            if (Cancel) return;
+            if (!StrongDelete.Exists(path)) return;
 
-            if (len > 0 && len <= 4096L * 1024 * 1024)
+            // 快捷方式：解析它指向的软件，连带删除
+            if (path.ToLowerInvariant().EndsWith(".lnk", StringComparison.Ordinal))
             {
-                byte[] buf = new byte[128 * 1024];
-                Random rnd = new Random();
-                using (FileStream fs = new FileStream(path, FileMode.Open, FileAccess.Write, FileShare.None))
+                string target = StrongDelete.ResolveShortcut(path);
+                if (!string.IsNullOrEmpty(target) && StrongDelete.Exists(target))
                 {
-                    for (int pass = 0; pass < passes && !Cancel; pass++)
+                    log.AppendLine("快捷方式指向：" + target);
+                    if (StrongDelete.IsDir(target))
                     {
-                        fs.Seek(0, SeekOrigin.Begin);
-                        long left = len;
-                        while (left > 0 && !Cancel)
+                        RunDir(target, passes, log);
+                    }
+                    else
+                    {
+                        string softDir = null;
+                        try { softDir = Path.GetDirectoryName(target); } catch { }
+                        if (!string.IsNullOrEmpty(softDir) && softDir.Length > 3 && StrongDelete.IsSafeSoftwareDir(softDir))
                         {
-                            int n = left > buf.Length ? buf.Length : (int)left;
-                            if (pass % 2 == 0) rnd.NextBytes(buf);
-                            else for (int i = 0; i < n; i++) buf[i] = 0x00;
-                            fs.Write(buf, 0, n);
-                            left -= n;
-                            DoneBytes += n;
+                            log.AppendLine("连带删除软件目录：" + softDir);
+                            RunDir(softDir, passes, log);
                         }
-                        fs.Flush();
+                        else
+                        {
+                            StrongDelete.WipeContent(target, passes, log);
+                            StrongDelete.ExecuteDelete(target, log);
+                        }
                     }
                 }
+                else
+                {
+                    log.AppendLine("快捷方式目标已不存在，只删快捷方式");
+                }
+                StrongDelete.ExecuteDelete(path, log);
+                return;
             }
-            try { File.Delete(path); log.AppendLine("已粉碎 " + path); }
-            catch (Exception ex) { log.AppendLine("删不掉 " + path + " : " + ex.Message); }
+
+            if (StrongDelete.IsDir(path)) { RunDir(path, passes, log); return; }
+
+            StrongDelete.WipeContent(path, passes, log);
+            bool ok = StrongDelete.ExecuteDelete(path, log);
+            if (!ok && log != null) log.AppendLine("注意：这项已登记重启后删除，重启才会消失　" + path);
         }
 
         public static void RunDir(string dir, int passes, StringBuilder log)
         {
             if (Cancel) return;
+            if (!StrongDelete.Exists(dir)) return;
+
+            // 先把目录内文件逐个覆写（长路径失败就跳过覆写，交给强删）
+            List<string> files = new List<string>();
+            CollectFiles(dir, files, 0);
+            for (int i = 0; i < files.Count && !Cancel; i++)
+            {
+                try { StrongDelete.WipeContent(files[i], passes, log); } catch { }
+            }
+
+            bool ok = StrongDelete.ExecuteDelete(dir, log);
+            if (!ok && log != null) log.AppendLine("注意：目录已登记重启后删除　" + dir);
+        }
+
+        static void CollectFiles(string dir, List<string> outList, int depth)
+        {
+            if (depth > 24) return;
             try
             {
                 string[] fs = Directory.GetFiles(dir);
-                for (int i = 0; i < fs.Length && !Cancel; i++)
-                {
-                    try { RunFile(fs[i], passes, log); } catch { }
-                }
+                for (int i = 0; i < fs.Length; i++) outList.Add(fs[i]);
                 string[] ds = Directory.GetDirectories(dir);
-                for (int i = 0; i < ds.Length && !Cancel; i++)
-                {
-                    RunDir(ds[i], passes, log);
-                    try { Directory.Delete(ds[i], true); } catch { }
-                }
+                for (int i = 0; i < ds.Length; i++) CollectFiles(ds[i], outList, depth + 1);
             }
             catch { }
         }
-
         public static long Size(string path)
         {
             try
