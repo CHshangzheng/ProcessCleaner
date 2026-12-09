@@ -571,17 +571,27 @@ namespace BackendProcessor
                 byte[] buf = new byte[128 * 1024];
                 Random rnd = new Random();
                 // 注意：.NET Framework 的 FileStream 不认 \\?\ 前缀，这里必须用普通路径
-                using (FileStream fs = new FileStream(path, FileMode.Open, FileAccess.Write, FileShare.None))
+                // 1MB 缓冲减少系统调用次数
+                using (FileStream fs = new FileStream(path, FileMode.Open, FileAccess.Write, FileShare.None, 1 << 20))
                 {
                     for (int pass = 0; pass < passes; pass++)
                     {
                         fs.Seek(0, SeekOrigin.Begin);
+                        bool zeroPass = (pass % 2 == 1);   // 奇数遍：全 0x00
+                        if (zeroPass && AsmCore.Available)
+                        {
+                            // 汇编 rep stosb 一次填满整块缓冲，整遍复用，不用逐块重填
+                            AsmCore.Fill(buf, 0, buf.Length, 0x00);
+                        }
                         long left = len;
                         while (left > 0)
                         {
                             int n = left > buf.Length ? buf.Length : (int)left;
-                            if (pass % 2 == 0) rnd.NextBytes(buf);
-                            else for (int i = 0; i < n; i++) buf[i] = 0x00;
+                            if (zeroPass)
+                            {
+                                if (!AsmCore.Available) AsmCore.Fill(buf, 0, n, 0x00);
+                            }
+                            else rnd.NextBytes(buf);
                             fs.Write(buf, 0, n);
                             left -= n;
                         }

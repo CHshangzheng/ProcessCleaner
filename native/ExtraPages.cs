@@ -573,14 +573,14 @@ namespace BackendProcessor
             Panel pg = _pages[7];
 
             Label t = new Label();
-            t.Text = "提权审计 · 服务 ACL / 未加引号路径";
+            t.Text = "提权审计 · 服务 ACL / 未加引号路径 / API 挂钩";
             t.Font = T.FB;
             t.ForeColor = T.Text;
             t.SetBounds(20, 18, 700, 26);
             pg.Controls.Add(t);
 
             Label d = new Label();
-            d.Text = "只读审计：看哪些 SYSTEM 服务能被普通账号替换、哪些服务路径没加引号。不改任何配置。";
+            d.Text = "只读审计：看哪些 SYSTEM 服务能被普通账号替换、哪些服务路径没加引号、ntdll 里哪些系统函数被改成了跳转。不改任何配置。";
             d.ForeColor = T.Sub;
             d.SetBounds(20, 46, 1040, 22);
             pg.Controls.Add(d);
@@ -631,13 +631,38 @@ namespace BackendProcessor
         {
             _auditStat.Text = "正在读 ACL…（服务多的时候要等十几秒）";
             List<Finding> got = null;
-            RunAsync(delegate { got = SvcAudit.ScanAll(); }, delegate
+            int hooked = 0, probed = 0;
+            RunAsync(delegate
+            {
+                List<Finding> list = SvcAudit.ScanAll();
+                try
+                {
+                    // 顺带扫一遍 ntdll：哪些系统函数被人改成了跳转（EDR/杀软用户态挂钩）
+                    List<HookScan.Hit> hits = HookScan.Scan(null);
+                    probed = hits.Count;
+                    for (int i = 0; i < hits.Count; i++)
+                    {
+                        if (!hits[i].Suspicious) continue;
+                        hooked++;
+                        Finding f = new Finding();
+                        f.Level = "橙";
+                        f.Kind = "API 挂钩";
+                        f.Name = hits[i].Name;
+                        f.Path = @"C:\Windows\System32\ntdll.dll";
+                        f.Detail = hits[i].Verdict + "　" + hits[i].Bytes;
+                        f.Key = hits[i].Name;
+                        list.Add(f);
+                    }
+                }
+                catch { }
+                got = list;
+            }, delegate
             {
                 _auditFindings = got == null ? new List<Finding>() : got;
                 RenderFindings(_auditFindings, _auditList);
                 int red = Patrol.CountLevel(_auditFindings, "红");
-                _auditStat.Text = string.Format("红 {0} · 橙 {1} · 共 {2} 项", red,
-                    _auditFindings.Count - red, _auditFindings.Count);
+                _auditStat.Text = string.Format("红 {0} · 橙 {1} · 共 {2} 项　｜　API 挂钩 {3}/{4}",
+                    red, _auditFindings.Count - red, _auditFindings.Count, hooked, probed);
             });
         }
     }

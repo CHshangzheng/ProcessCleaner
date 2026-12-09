@@ -1061,6 +1061,12 @@ namespace BackendProcessor
             recheck.Click += delegate { CheckDriver(false); };
             pg.Controls.Add(recheck);
 
+            Label asmLine = new Label();
+            asmLine.SetBounds(20, 274, 1044, 36);
+            asmLine.ForeColor = Color.FromArgb(120, 200, 170);
+            asmLine.Text = AsmCore.Describe() + "\r\n内嵌机器码直调：rep stosb 批量填充、rdtscp 读硬件周期、cpuid 探测指令集";
+            pg.Controls.Add(asmLine);
+
             Label tip = new Label();
             tip.Text = "装驱动要两步前提：BIOS 里关掉 Secure Boot，然后管理员执行 bcdedit /set testsigning on 并重启。\r\n" +
                        "全程不需要联网：签名校验和证书都是本机的事，断网照样能装。\r\n" +
@@ -1077,7 +1083,7 @@ namespace BackendProcessor
             _drvLog.ForeColor = T.Sub;
             _drvLog.BorderStyle = BorderStyle.None;
             _drvLog.Font = new Font("Consolas", 9f);
-            _drvLog.SetBounds(20, 280, 1044, 196);
+            _drvLog.SetBounds(20, 316, 1044, 160);
             pg.Controls.Add(_drvLog);
         }
 
